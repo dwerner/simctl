@@ -1,0 +1,26 @@
+[project]
+name = "sims4-mods"
+version = "0.1.0"
+description = "Sims 4 mod development workspace"
+requires-python = "==3.7.*"
+
+[tool.uv]
+# Dev dependencies - these are for tooling, not runtime
+dev-dependencies = [
+    "decompyle3>=3.9.3",
+    "pyright", # Type checking
+    "ruff", # Linting
+    "uncompyle6>=3.9.3",
+]
+
+[tool.pyright]
+pythonVersion = "3.7"
+typeCheckingMode = "basic"
+
+[tool.ruff]
+target-version = "py37"
+line-length = 120
+
+[project.scripts]
+build = "tools.build:main"
+launch = "tools.launch:main"

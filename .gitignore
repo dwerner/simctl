@@ -1,0 +1,29 @@
+# Build output
+dist/
+*.ts4script
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# EA decompiled scripts (not ours to commit)
+decompiled/
+
+# Game data symlink
+user-data
+
+# Packages (downloaded game files)
+packages/
+
+# Tuning (game data)
+tuning/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# Logs
+logs/
+*.log
