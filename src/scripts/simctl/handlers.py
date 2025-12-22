@@ -964,6 +964,108 @@ def handle_select_career(request: Dict[str, Any]) -> Dict[str, Any]:
         return {'error': str(e)}
 
 
+def handle_list_lots(request: Dict[str, Any]) -> Dict[str, Any]:
+    """List all available lots/zones."""
+    import services
+    import build_buy
+    import sims4.resources
+
+    console_log("list_lots")
+
+    persistence = services.get_persistence_service()
+    if persistence is None:
+        return {'error': 'No persistence service'}
+
+    current_zone_id = services.current_zone_id()
+    lots = []
+
+    try:
+        venue_manager = services.get_instance_manager(sims4.resources.Types.VENUE)
+
+        for neighborhood in persistence.get_neighborhoods_proto_buf_gen():
+            neighborhood_name = neighborhood.name or "Unknown"
+
+            for lot in neighborhood.lots:
+                zone_id = lot.zone_instance_id
+                zone_proto = persistence.get_zone_proto_buff(zone_id)
+
+                if zone_proto is None:
+                    continue
+
+                lot_info = {
+                    'zone_id': zone_id,
+                    'lot_id': zone_proto.lot_id if hasattr(zone_proto, 'lot_id') else zone_id,
+                    'world_id': zone_proto.world_id if hasattr(zone_proto, 'world_id') else 0,
+                    'name': zone_proto.name or f"Lot {zone_id}",
+                    'neighborhood': neighborhood_name,
+                    'is_current': zone_id == current_zone_id,
+                }
+
+                # Get venue type
+                try:
+                    venue_type = build_buy.get_current_venue(zone_id)
+                    if venue_type and venue_manager:
+                        venue_tuning = venue_manager.get(venue_type)
+                        if venue_tuning:
+                            lot_info['venue'] = venue_tuning.__name__
+                except Exception:
+                    pass
+
+                # Check if residential (has household)
+                household_id = persistence.get_household_id_from_zone_id(zone_id)
+                lot_info['residential'] = household_id is not None and household_id != 0
+
+                lots.append(lot_info)
+
+    except Exception as e:
+        return {'error': str(e)}
+
+    return {'lots': lots, 'count': len(lots)}
+
+
+def handle_travel(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Travel to a specific lot/zone."""
+    import services
+    import sims4.commands
+
+    zone_id = request.get('zone_id')
+    if not zone_id:
+        return {'error': 'Missing zone_id'}
+
+    console_log(f"travel to zone {zone_id}")
+
+    client = services.client_manager().get_first_client()
+    if client is None:
+        return {'error': 'No client found'}
+
+    sim_info = client.active_sim_info
+    if sim_info is None:
+        return {'error': 'No active sim'}
+
+    # Get zone info for world_id
+    persistence = services.get_persistence_service()
+    zone_proto = persistence.get_zone_proto_buff(zone_id)
+    if zone_proto is None:
+        return {'error': f'Zone {zone_id} not found'}
+
+    world_id = zone_proto.world_id if hasattr(zone_proto, 'world_id') else 0
+    lot_name = zone_proto.name or f"Lot {zone_id}"
+
+    # Use the travel command (opt_sim is optional, just pass lot_id and world_id)
+    cmd = f"sims.travel_to_specific_location {zone_id} {world_id}"
+    console_log(f"Executing: {cmd}")
+
+    try:
+        sims4.commands.execute(cmd, client.id)
+        return {
+            'success': True,
+            'zone_id': zone_id,
+            'lot_name': lot_name,
+        }
+    except Exception as e:
+        return {'error': str(e)}
+
+
 def handle_phone_call(request: Dict[str, Any]) -> Dict[str, Any]:
     """Make a phone call to a sim (works for sims not on lot)."""
     import services
@@ -1007,15 +1109,18 @@ def handle_phone_call(request: Dict[str, Any]) -> Dict[str, Any]:
         target_sim_id=target_id
     )
 
-    # For phone interactions to non-instanced sims, we need the sim's phone as target
-    # The target_sim_id in context tells the interaction who to call
-    if target_sim_info.is_instanced():
-        target = target_sim_info.get_sim_instance()
-    else:
-        # Use the caller's phone or sim as target, context has target_sim_id
-        target = sim
+    # For phone interactions to non-instanced sims:
+    # - Use target instance if available, otherwise use caller sim
+    # - Pass picked_item_ids with target sim_id (this is the key!)
+    target_instance = target_sim_info.get_sim_instance() if target_sim_info.is_instanced() else None
+    target_object = target_instance or sim
 
-    result = sim.push_super_affordance(phone_chat, target, context)
+    result = sim.push_super_affordance(
+        phone_chat,
+        target_object,
+        context,
+        picked_item_ids={target_id}
+    )
 
     if result:
         target_name = f'{target_sim_info.first_name} {target_sim_info.last_name}'
@@ -1053,4 +1158,7 @@ HANDLERS = {
     'list_careers': handle_list_careers,
     'select_career': handle_select_career,
     'phone_call': handle_phone_call,
+    'list_lots': handle_list_lots,
+    'travel': handle_travel,
+    'introduce': handle_introduce,
 }

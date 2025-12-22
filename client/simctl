@@ -31,6 +31,8 @@ Usage:
     simctl dialog <index>           - Select dialog option by index
 
     simctl call <sim>               - Phone call a sim (by name)
+    simctl lots [filter]            - List available lots (park, bar, gym, etc.)
+    simctl travel <zone_id|name>    - Travel to a lot
     simctl careers                  - List available careers
     simctl career <id>              - Join a career by ID
 
@@ -784,6 +786,71 @@ def main():
             result = send_cmd("phone_call", target_id=target_id)
             if result.get("success"):
                 print(f"Started call with {result.get('target')}")
+            else:
+                print(f"Error: {result.get('error', 'Unknown error')}")
+
+        elif cmd == "lots":
+            result = send_cmd("list_lots")
+            if "error" in result:
+                print(f"Error: {result['error']}")
+            else:
+                lots = result.get("lots", [])
+                # Optional filter
+                filter_query = sys.argv[2].lower() if len(sys.argv) > 2 else None
+                if filter_query:
+                    lots = [l for l in lots if
+                            filter_query in l.get("name", "").lower() or
+                            filter_query in l.get("venue", "").lower() or
+                            filter_query in l.get("neighborhood", "").lower()]
+
+                # Sort: community lots first, then by name
+                lots.sort(key=lambda l: (l.get("residential", False), l.get("name", "")))
+
+                print(f"Available lots ({len(lots)}):\n")
+                for lot in lots:
+                    current = " *" if lot.get("is_current") else ""
+                    venue = lot.get("venue", "residential" if lot.get("residential") else "unknown")
+                    print(f"  {lot['zone_id']:>12}  {lot['name']:<30} {venue:<20} {lot['neighborhood']}{current}")
+
+        elif cmd == "travel":
+            if len(sys.argv) < 3:
+                print("Usage: simctl travel <zone_id or name>")
+                print("Use 'simctl lots' to see available lots")
+                sys.exit(1)
+            travel_arg = sys.argv[2]
+
+            # If numeric, use directly
+            if travel_arg.isdigit():
+                zone_id = int(travel_arg)
+            else:
+                # Search by name
+                result = send_cmd("list_lots")
+                if "error" in result:
+                    print(f"Error: {result['error']}")
+                    sys.exit(1)
+
+                query = travel_arg.lower()
+                matches = [l for l in result.get("lots", [])
+                          if query in l.get("name", "").lower() or
+                             query in l.get("venue", "").lower()]
+
+                if not matches:
+                    print(f"No lot matching '{travel_arg}'")
+                    sys.exit(1)
+                if len(matches) > 1:
+                    print(f"Multiple lots match '{travel_arg}':\n")
+                    for l in matches[:10]:
+                        venue = l.get("venue", "unknown")
+                        print(f"  {l['zone_id']:>12}  {l['name']:<30} {venue}")
+                    print("\nBe more specific or use zone_id.")
+                    sys.exit(1)
+
+                zone_id = matches[0]["zone_id"]
+                print(f"Traveling to: {matches[0]['name']}")
+
+            result = send_cmd("travel", zone_id=zone_id)
+            if result.get("success"):
+                print(f"Traveling to {result.get('lot_name')}...")
             else:
                 print(f"Error: {result.get('error', 'Unknown error')}")
 

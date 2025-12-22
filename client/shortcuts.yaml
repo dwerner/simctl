@@ -6,9 +6,16 @@
 interactions:
   # Greetings (si_ = super interaction, starts social group)
   greet: si_touching_Greeting_Handshake
-  introduce: si_touching_Greeting_Handshake
   wave: nonTouching_Unpaired_Greeting_Wave
   hug: si_touching_Greetings_Hug
+
+  # Introductions (establish has_met relationship bit)
+  introduce: mixer_social_FriendlyIntroduction_greetings
+  intro: mixer_social_FriendlyIntroduction_greetings
+  funnyintro: mixer_social_FunnyIntroduction_greetings
+  rudeintro: mixer_social_RudeIntroduction_greetings
+  flirtintro: mixer_social_FlirtyIntroduction_greetings_skills
+  cheerintro: mixer_social_CheerfulIntroduction_greetings_skills
 
   # Needs
   toilet: toilet-use-sitting
