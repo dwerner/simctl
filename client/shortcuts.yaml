@@ -1,0 +1,40 @@
+# Interaction shortcuts
+# Usage: simctl push <shortcut> [target]
+# Values are full interaction names from the game
+# Note: Use si_ (super interaction) not mixer_ for direct push
+
+interactions:
+  # Greetings (si_ = super interaction, starts social group)
+  greet: si_touching_Greeting_Handshake
+  introduce: si_touching_Greeting_Handshake
+  wave: nonTouching_Unpaired_Greeting_Wave
+  hug: si_touching_Greetings_Hug
+
+  # Needs
+  toilet: toilet-use-sitting
+  shower: shower_takeshower_wall_noprivacy_YAE
+  sleep: bed_sleep
+  eat: fridge_GrabSnackAutonomously
+  cook: fridge_CookGroupMeal_Autonomously
+  dinner: fridge_Cook_PieMenu_Dinner_1Serving_Ingredients
+
+  # Social (sustained - better for social need)
+  # Note: mixer_ interactions require has_met relationship bit
+  joke: mixer_socials_TellJoke_group_Funny_alwaysOn
+  highfive: si_touching_Greeting_HighFive
+  chat: phone_Chat
+  call: phone_Picker_Chat
+  invite: phone_Picker_InviteTo_NEW
+  invitein: sim_InviteIn
+  hangout: bonfire_InviteToHangOut
+
+  # Career
+  job: phone_JoinCareer
+
+  # Services
+  repair: phone_HireRepair
+  maid: phone_HireMaid
+  pizza: phone_HirePizzaDelivery
+
+  # Travel
+  home: sim-gohome

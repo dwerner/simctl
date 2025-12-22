@@ -1,0 +1,869 @@
+#!/usr/bin/env python3
+"""
+CLI client for the Sims 4 simctl server.
+
+Usage:
+    simctl ping                     - Test connection
+    simctl sims                     - List all sims
+    simctl active                   - Show active sim info
+    simctl needs                    - Show active sim's needs
+    simctl queue                    - Show interaction queue
+    simctl objects [limit]          - List lot objects
+    simctl time                     - Show game time
+    simctl mood                     - Show sim's mood
+    simctl relationships            - Show sim's relationships
+    simctl say "message"            - Show notification
+
+    simctl speed                    - Show current game speed
+    simctl pause                    - Pause game
+    simctl play                     - Resume normal speed
+    simctl fast                     - Speed 2
+    simctl fastest                  - Speed 3
+
+    simctl do <action> [target]     - Do an action (by name)
+    simctl search <query>           - Search interactions
+    simctl find <query>             - Search objects
+    simctl cancel                   - Cancel queued actions
+
+    simctl watch                    - Stream game events (Ctrl+C to stop)
+
+    simctl dialog                   - Show current dialog options
+    simctl dialog <index>           - Select dialog option by index
+
+    simctl call <sim>               - Phone call a sim (by name)
+    simctl careers                  - List available careers
+    simctl career <id>              - Join a career by ID
+
+Examples:
+    simctl do shower                - Take a shower
+    simctl do eat fridge            - Get food from fridge
+    simctl do sit sofa              - Sit on the sofa
+    simctl do sleep bed             - Go to sleep
+
+Shortcuts (see shortcuts.yaml):
+    simctl push introduce Nancy     - Introduce to Nancy
+    simctl push chat Nancy          - Chat with Nancy
+    simctl push toilet              - Use toilet
+"""
+import json
+import os
+import socket
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+def load_shortcuts() -> dict:
+    """Load interaction shortcuts from yaml."""
+    shortcut_file = Path(__file__).parent / "shortcuts.yaml"
+    if shortcut_file.exists():
+        with open(shortcut_file) as f:
+            data = yaml.safe_load(f)
+            return data.get("interactions", {})
+    return {}
+
+
+SHORTCUTS = load_shortcuts()
+
+
+def send_cmd(action: str, **kwargs) -> dict:
+    """Send a command to the simctl server."""
+    request = {"action": action, **kwargs}
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.connect(("localhost", 8888))
+        s.send(json.dumps(request).encode() + b"\n")
+
+        # Read response
+        data = b""
+        while True:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+            if b"\n" in data:
+                break
+
+        return json.loads(data.decode().strip())
+
+
+def print_json(data: Any) -> None:
+    """Pretty print JSON data."""
+    print(json.dumps(data, indent=2))
+
+
+def calc_distance(pos1: dict, pos2: dict) -> float:
+    """Calculate 2D distance between two positions."""
+    import math
+    dx = pos1['x'] - pos2['x']
+    dz = pos1['z'] - pos2['z']  # z is horizontal in Sims
+    return math.sqrt(dx*dx + dz*dz)
+
+
+def print_sims(data: dict, active_pos: dict = None) -> None:
+    """Format sim list output."""
+    if "error" in data:
+        print(f"Error: {data['error']}")
+        return
+
+    sims = data.get("sims", [])
+    print(f"Found {len(sims)} sims:\n")
+
+    for sim in sims:
+        name = f"{sim['first_name']} {sim['last_name']}"
+        age = sim.get("age", "?")
+        household = sim.get("household", "Unknown")
+        instanced = "✓" if sim.get("is_instanced") else " "
+        mood = sim.get("mood", "")
+
+        # Calculate distance if positions available
+        dist_str = ""
+        if active_pos and sim.get("position"):
+            dist = calc_distance(active_pos, sim["position"])
+            dist_str = f" ({dist:.0f}m)"
+
+        print(f"  [{instanced}] {sim['id']:>20}  {name:<25} {age:<10} {household}{dist_str}")
+        if mood:
+            print(f"      Mood: {mood}")
+
+
+def print_active(data: dict) -> None:
+    """Format active sim output."""
+    if "error" in data:
+        print(f"Error: {data['error']}")
+        return
+
+    print(f"Active Sim: {data['first_name']} {data['last_name']}")
+    print(f"  ID: {data['id']}")
+    print(f"  Age: {data.get('age', '?')}")
+
+    if "household" in data:
+        print(f"  Household: {data['household']}")
+        print(f"  Funds: §{data.get('funds', 0):,}")
+
+    if "position" in data:
+        pos = data["position"]
+        print(f"  Position: ({pos['x']:.1f}, {pos['y']:.1f}, {pos['z']:.1f})")
+
+    if "current_action" in data:
+        print(f"  Current: {data['current_action']}")
+
+
+def print_needs(data: dict) -> None:
+    """Format needs output."""
+    if "error" in data:
+        print(f"Error: {data['error']}")
+        return
+
+    print(f"Needs for {data.get('sim_name', 'Unknown')}:\n")
+
+    needs = data.get("needs", {})
+    for name, values in sorted(needs.items()):
+        val = values["value"]
+        # Sims 4 needs range from -100 to 100
+        # Bar: 0 filled at -100, 10 at 0, 20 at 100
+        bar_len = int((val + 100) / 10)
+        bar_len = max(0, min(20, bar_len))  # Clamp to 0-20
+        bar = "█" * bar_len + "░" * (20 - bar_len)
+
+        # Shorten name for display
+        short_name = name.replace("Commodity_", "").replace("Motive_", "")
+        print(f"  {short_name:<20} [{bar}] {val:6.1f}")
+
+
+def print_queue(data: dict) -> None:
+    """Format queue output."""
+    if "error" in data:
+        print(f"Error: {data['error']}")
+        return
+
+    print(f"Queue for {data.get('sim', 'Unknown')}:\n")
+
+    queue = data.get("queue", [])
+    if not queue:
+        print("  (empty)")
+        return
+
+    for i, item in enumerate(queue):
+        status = item["status"]
+        name = item["name"]
+        marker = "▶" if status == "running" else "○"
+        print(f"  {marker} {name}")
+
+
+def print_objects(data: dict) -> None:
+    """Format objects output."""
+    if "error" in data:
+        print(f"Error: {data['error']}")
+        return
+
+    objects = data.get("objects", [])
+    print(f"Found {data.get('count', len(objects))} objects:\n")
+
+    for obj in objects:
+        pos = obj.get("position", {})
+        pos_str = f"({pos.get('x', 0):.0f}, {pos.get('y', 0):.0f}, {pos.get('z', 0):.0f})" if pos else ""
+        print(f"  {obj['id']:>20}  {obj['name']:<35} {pos_str}")
+
+
+def print_search(data: dict) -> None:
+    """Format search results."""
+    if "error" in data:
+        print(f"Error: {data['error']}")
+        return
+
+    interactions = data.get("interactions", [])
+    print(f"Found {len(interactions)} interactions:\n")
+
+    for item in interactions:
+        print(f"  {item['id']:>10}  {item['name']}")
+
+
+def watch_events() -> None:
+    """Stream events from the server."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.connect(("localhost", 8888))
+        s.send(b'{"action": "watch"}\n')
+
+        buf = b""
+        while True:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                if line.strip():
+                    event = json.loads(line.decode())
+
+                    # Format timestamp
+                    ts = event.get("time", 0)
+                    time_str = datetime.fromtimestamp(ts).strftime("%H:%M:%S") if ts else "??:??:??"
+
+                    # Format event
+                    event_type = event.get("type", "Unknown")
+                    data = event.get("data", {})
+
+                    # Build data string from all fields
+                    parts = []
+                    if data.get("sim"):
+                        parts.append(data["sim"])
+                    if data.get("interaction"):
+                        parts.append(data["interaction"])
+                    if data.get("target"):
+                        parts.append(f"-> {data['target']}")
+                    if data.get("skill"):
+                        skill_str = data["skill"]
+                        if data.get("level"):
+                            skill_str += f" lvl {data['level']}"
+                        parts.append(skill_str)
+                    if data.get("mood"):
+                        parts.append(f"mood:{data['mood']}")
+                    if data.get("buff"):
+                        parts.append(f"buff:{data['buff']}")
+
+                    data_str = " | ".join(parts) if parts else str(data)
+                    print(f"[{time_str}] {event_type}: {data_str}")
+
+
+def find_object(query: str) -> dict | None:
+    """Find an object by name substring."""
+    result = send_cmd("get_lot_objects", limit=500)
+    if "error" in result:
+        return None
+
+    query_lower = query.lower()
+    for obj in result.get("objects", []):
+        if query_lower in obj["name"].lower():
+            return obj
+    return None
+
+
+def find_sim(query: str) -> dict | list | None:
+    """Find a sim by name. Matches first, last, or full name.
+    Returns: sim dict, list of matches if ambiguous, or None if not found."""
+    result = send_cmd("get_sims")
+    if "error" in result:
+        return None
+
+    query_lower = query.lower()
+    matches = []
+    for sim in result.get("sims", []):
+        first = sim['first_name'].lower()
+        last = sim['last_name'].lower()
+        full = f"{first} {last}"
+        if query_lower == first or query_lower == last or query_lower == full:
+            matches.append(sim)
+
+    if len(matches) == 0:
+        return None
+    if len(matches) == 1:
+        return matches[0]
+    return matches  # Multiple matches
+
+
+def find_target(query: str) -> tuple[int, str] | list | None:
+    """Find a target by name - tries sims first, then objects.
+    Returns (id, type), list of matches if ambiguous, or None."""
+    # Try sim first
+    sim = find_sim(query)
+    if isinstance(sim, list):
+        return sim  # Ambiguous
+    if sim:
+        return (sim['id'], 'sim')
+
+    # Try object
+    obj = find_object(query)
+    if obj:
+        return (obj['id'], 'object')
+
+    return None
+
+
+def find_interaction(query: str, target_hint: str = None) -> dict | None:
+    """Find best matching interaction."""
+    result = send_cmd("search_interactions", query=query, limit=50)
+    if "error" in result:
+        return None
+
+    interactions = result.get("interactions", [])
+    if not interactions:
+        return None
+
+    # Prefer interactions that match the target hint
+    if target_hint:
+        hint_lower = target_hint.lower()
+        for item in interactions:
+            if hint_lower in item["name"].lower():
+                return item
+
+    # Return first (best) match
+    return interactions[0]
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__)
+        sys.exit(1)
+
+    cmd = sys.argv[1].lower()
+
+    try:
+        if cmd == "ping":
+            result = send_cmd("ping")
+            print("Pong!" if result.get("pong") else f"Error: {result}")
+
+        elif cmd == "sims" or cmd == "nearby":
+            result = send_cmd("get_sims")
+            # Filter to only instanced (nearby) sims if requested
+            if cmd == "nearby" or (len(sys.argv) > 2 and sys.argv[2] == "--nearby"):
+                result["sims"] = [s for s in result.get("sims", []) if s.get("is_instanced")]
+            # Get active sim position for distance calculation
+            active = send_cmd("get_active_sim")
+            active_pos = active.get("position") if "error" not in active else None
+            print_sims(result, active_pos)
+
+        elif cmd == "active":
+            result = send_cmd("get_active_sim")
+            print_active(result)
+
+        elif cmd == "needs":
+            sim_id = int(sys.argv[2]) if len(sys.argv) > 2 else None
+            result = send_cmd("get_needs", sim_id=sim_id) if sim_id else send_cmd("get_needs")
+            print_needs(result)
+
+        elif cmd == "queue":
+            sim_id = int(sys.argv[2]) if len(sys.argv) > 2 else None
+            result = send_cmd("get_queue", sim_id=sim_id) if sim_id else send_cmd("get_queue")
+            print_queue(result)
+
+        elif cmd == "objects":
+            limit = int(sys.argv[2]) if len(sys.argv) > 2 else 50
+            result = send_cmd("get_lot_objects", limit=limit)
+            print_objects(result)
+
+        elif cmd == "time":
+            result = send_cmd("get_time")
+            if "error" in result:
+                print(f"Error: {result['error']}")
+            else:
+                print(f"Time: {result['hour']:02d}:{result['minute']:02d}")
+                print(f"Day: {result['day_name']} (Week {result['week']})")
+                print(f"Daytime: {'Yes' if result['is_day'] else 'No'}")
+
+        elif cmd == "mood":
+            sim_id = int(sys.argv[2]) if len(sys.argv) > 2 else None
+            result = send_cmd("get_mood", sim_id=sim_id) if sim_id else send_cmd("get_mood")
+            if "error" in result:
+                print(f"Error: {result['error']}")
+            else:
+                print(f"Sim: {result['sim_name']}")
+                print(f"Mood: {result['mood']} (intensity: {result['intensity']})")
+
+        elif cmd == "relationships" or cmd == "rels":
+            sim_id = int(sys.argv[2]) if len(sys.argv) > 2 else None
+            result = send_cmd("get_relationships", sim_id=sim_id) if sim_id else send_cmd("get_relationships")
+            if "error" in result:
+                print(f"Error: {result['error']}")
+            else:
+                print(f"Relationships for {result['sim_name']}:\n")
+                if result['count'] == 0:
+                    print("  (none)")
+                else:
+                    for rel in result['relationships']:
+                        met = "✓" if rel.get('has_met') else " "
+                        print(f"  [{met}] {rel['name']}: {rel['score']:.0f}")
+
+        elif cmd == "speed":
+            # If a value is provided, set speed; otherwise get it
+            if len(sys.argv) > 2:
+                speed_val = sys.argv[2].lower()
+                # Map common names
+                speed_map = {"pause": "pause", "paused": "pause", "0": "pause",
+                             "normal": "normal", "play": "normal", "1": "normal",
+                             "fast": "speed2", "2": "speed2",
+                             "fastest": "speed3", "3": "speed3"}
+                speed_arg = speed_map.get(speed_val, speed_val)
+                result = send_cmd("set_speed", speed=speed_arg)
+                if result.get("success"):
+                    print(f"Speed set to: {result.get('speed', speed_arg)}")
+                else:
+                    print(f"Error: {result.get('error', 'Unknown error')}")
+            else:
+                result = send_cmd("get_speed")
+                if "error" in result:
+                    print(f"Error: {result['error']}")
+                else:
+                    speed = result['speed']
+                    paused = result['paused']
+                    build = result['build_mode']
+                    status = []
+                    if paused:
+                        status.append("PAUSED")
+                    if build:
+                        status.append("BUILD MODE")
+                    status_str = f" ({', '.join(status)})" if status else ""
+                    print(f"Speed: {speed}{status_str}")
+
+        elif cmd == "pause":
+            result = send_cmd("set_speed", speed="pause")
+            if result.get("success"):
+                print("Game paused")
+            else:
+                print(f"Error: {result.get('error', 'Unknown error')}")
+
+        elif cmd == "play":
+            result = send_cmd("set_speed", speed="normal")
+            if result.get("success"):
+                print("Game resumed (normal speed)")
+            else:
+                print(f"Error: {result.get('error', 'Unknown error')}")
+
+        elif cmd == "fast":
+            result = send_cmd("set_speed", speed="speed2")
+            if result.get("success"):
+                print("Speed 2")
+            else:
+                print(f"Error: {result.get('error', 'Unknown error')}")
+
+        elif cmd == "fastest":
+            result = send_cmd("set_speed", speed="speed3")
+            if result.get("success"):
+                print("Speed 3")
+            else:
+                print(f"Error: {result.get('error', 'Unknown error')}")
+
+        elif cmd == "say":
+            if len(sys.argv) < 3:
+                print("Usage: simctl say <message> [title]")
+                sys.exit(1)
+            message = sys.argv[2]
+            title = sys.argv[3] if len(sys.argv) > 3 else None
+            kwargs = {"message": message}
+            if title:
+                kwargs["title"] = title
+            result = send_cmd("say", **kwargs)
+            print("Said!" if result.get("success") else f"Error: {result}")
+
+        elif cmd == "search":
+            if len(sys.argv) < 3:
+                print("Usage: simctl search <query>")
+                sys.exit(1)
+            query = sys.argv[2]
+            result = send_cmd("search_interactions", query=query, limit=30)
+            print_search(result)
+
+        elif cmd == "find":
+            if len(sys.argv) < 3:
+                print("Usage: simctl find <query>")
+                sys.exit(1)
+            query = sys.argv[2]
+            result = send_cmd("get_lot_objects", limit=500)
+            if "error" in result:
+                print(f"Error: {result['error']}")
+                sys.exit(1)
+
+            query_lower = query.lower()
+            matches = [o for o in result.get("objects", []) if query_lower in o["name"].lower()]
+            print(f"Found {len(matches)} objects matching '{query}':\n")
+            for obj in matches[:20]:
+                pos = obj.get("position", {})
+                pos_str = f"({pos.get('x', 0):.0f}, {pos.get('y', 0):.0f}, {pos.get('z', 0):.0f})" if pos else ""
+                print(f"  {obj['id']:>20}  {obj['name']:<35} {pos_str}")
+            if len(matches) > 20:
+                print(f"\n  ... and {len(matches) - 20} more")
+
+        elif cmd == "do":
+            if len(sys.argv) < 3:
+                print("Usage: simctl do <action> [target] [action# target#]")
+                print("Examples:")
+                print("  simctl do shower              # list matching interactions")
+                print("  simctl do shower 3            # pick interaction 3")
+                print("  simctl do eat fridge          # list actions & objects")
+                print("  simctl do eat fridge 2 1      # action 2, object 1")
+                sys.exit(1)
+
+            action = sys.argv[2]
+            target_name = None
+            action_choice = None
+            target_choice = None
+
+            # Parse args: action [target] [action# [target#]]
+            args = sys.argv[3:]
+            non_numeric = [a for a in args if not a.isdigit()]
+            numeric = [int(a) for a in args if a.isdigit()]
+
+            if non_numeric:
+                target_name = non_numeric[0]
+            if len(numeric) >= 1:
+                action_choice = numeric[0]
+            if len(numeric) >= 2:
+                target_choice = numeric[1]
+
+            # Find interactions
+            result = send_cmd("search_interactions", query=action, limit=10)
+            if "error" in result:
+                print(f"Error: {result['error']}")
+                sys.exit(1)
+
+            interactions = result.get("interactions", [])
+            if not interactions:
+                print(f"No interactions found matching '{action}'")
+                sys.exit(1)
+
+            # Find target objects if specified
+            target_objects = []
+            if target_name:
+                obj_result = send_cmd("get_lot_objects", limit=500)
+                if "error" not in obj_result:
+                    target_lower = target_name.lower()
+                    target_objects = [o for o in obj_result.get("objects", [])
+                                      if target_lower in o["name"].lower()][:10]
+
+            # If missing choices, show options
+            need_action = action_choice is None
+            need_target = target_name and target_choice is None
+
+            if need_action or need_target:
+                if need_action:
+                    print(f"\nActions matching '{action}':\n")
+                    for i, item in enumerate(interactions, 1):
+                        print(f"  {i}. {item['name']}")
+
+                if need_target:
+                    if not target_objects:
+                        print(f"\nNo objects found matching '{target_name}'")
+                    else:
+                        print(f"\nObjects matching '{target_name}':\n")
+                        for i, obj in enumerate(target_objects, 1):
+                            print(f"  {i}. {obj['name']}")
+
+                # Show usage hint
+                if target_name:
+                    print(f"\nUsage: simctl do {action} {target_name} <action#> <object#>")
+                else:
+                    print(f"\nUsage: simctl do {action} <action#>")
+                sys.exit(0)
+
+            # Validate choices
+            if action_choice < 1 or action_choice > len(interactions):
+                print(f"Invalid action choice {action_choice}. Pick 1-{len(interactions)}")
+                sys.exit(1)
+
+            interaction = interactions[action_choice - 1]
+
+            target_obj = None
+            if target_name:
+                if not target_objects:
+                    print(f"No objects found matching '{target_name}'")
+                    sys.exit(1)
+                if target_choice < 1 or target_choice > len(target_objects):
+                    print(f"Invalid object choice {target_choice}. Pick 1-{len(target_objects)}")
+                    sys.exit(1)
+                target_obj = target_objects[target_choice - 1]
+
+            # Show what we're doing
+            print(f"Action: {interaction['name']}")
+            if target_obj:
+                print(f"Target: {target_obj['name']}")
+
+            # Push it
+            kwargs = {"interaction_id": interaction["id"]}
+            if target_obj:
+                kwargs["target_id"] = target_obj["id"]
+
+            result = send_cmd("push_interaction", **kwargs)
+            if result.get("success"):
+                print(f"OK - queued {interaction['name']}")
+            else:
+                print(f"Failed: {result.get('error', 'Unknown error')}")
+
+        elif cmd == "push":
+            if len(sys.argv) < 3:
+                print("Usage: simctl push <interaction> [target]")
+                print("  interaction: ID or name search (e.g. 26177 or 'introduction')")
+                print("  target: ID or name (e.g. 'Nancy' or 'fridge')")
+                sys.exit(1)
+
+            # Resolve interaction (ID, shortcut, or name search)
+            interaction_arg = sys.argv[2]
+            if interaction_arg.isdigit():
+                interaction_id = int(interaction_arg)
+                interaction_name = None
+            else:
+                # Check shortcuts first
+                shortcut_value = SHORTCUTS.get(interaction_arg)
+                if shortcut_value:
+                    print(f"Shortcut: {interaction_arg} -> {shortcut_value}")
+                    # Shortcuts use exact match
+                    search = send_cmd("search_interactions", query=shortcut_value, limit=1, exact=True)
+                else:
+                    # Regular search uses partial match
+                    search = send_cmd("search_interactions", query=interaction_arg, limit=1)
+
+                matches = search.get("interactions", [])
+                if not matches:
+                    term = shortcut_value or interaction_arg
+                    print(f"No interaction matching '{term}'")
+                    sys.exit(1)
+                interaction_id = matches[0]["id"]
+                interaction_name = matches[0]["name"]
+                print(f"Found: {interaction_name}")
+
+            # Resolve target (ID or name)
+            target_id = None
+            if len(sys.argv) > 3:
+                target_arg = sys.argv[3]
+                if target_arg.isdigit():
+                    target_id = int(target_arg)
+                else:
+                    target = find_target(target_arg)
+                    if target is None:
+                        print(f"Target '{target_arg}' not found")
+                        sys.exit(1)
+                    if isinstance(target, list):
+                        print(f"Multiple sims match '{target_arg}':")
+                        for sim in target:
+                            print(f"  {sim['first_name']} {sim['last_name']}")
+                        print(f"\nBe more specific.")
+                        sys.exit(1)
+                    target_id, target_type = target
+                    print(f"Target: {target_arg} ({target_type})")
+
+            kwargs = {"interaction_id": interaction_id}
+            if target_id:
+                kwargs["target_id"] = target_id
+            result = send_cmd("push_interaction", **kwargs)
+            if result.get("success"):
+                print(f"Pushed: {result.get('interaction')}")
+            else:
+                print(f"Failed: {result.get('error', 'Unknown error')}")
+
+        elif cmd == "cancel":
+            result = send_cmd("cancel_interactions")
+            print(f"Cancelled for {result.get('sim')}" if result.get("success") else f"Error: {result}")
+
+        elif cmd == "switch":
+            if len(sys.argv) < 3:
+                print("Usage: simctl switch <sim_id>")
+                sys.exit(1)
+            sim_id = int(sys.argv[2])
+            result = send_cmd("set_active_sim", sim_id=sim_id)
+            if result.get("success"):
+                print(f"Switched to: {result.get('active_sim')}")
+            else:
+                print(f"Error: {result.get('error')}")
+
+        elif cmd == "watch":
+            print("Watching for events... (Ctrl+C to stop)\n")
+            try:
+                watch_events()
+            except KeyboardInterrupt:
+                print("\nStopped watching.")
+
+        elif cmd == "shortcuts":
+            if not SHORTCUTS:
+                print("No shortcuts defined (check shortcuts.yaml)")
+            else:
+                print("Available shortcuts:\n")
+                for name, target in SHORTCUTS.items():
+                    print(f"  {name:<15} -> {target}")
+
+        elif cmd == "dialog":
+            if len(sys.argv) > 2:
+                # Select an option
+                index = int(sys.argv[2])
+                result = send_cmd("dialog_select", index=index)
+                if result.get("success"):
+                    print(f"Selected option {index}")
+                else:
+                    print(f"Error: {result.get('error', 'Unknown error')}")
+            else:
+                # Show current dialog
+                result = send_cmd("get_dialog")
+                if result.get("dialog") is None and result.get("count", 0) == 0:
+                    print("No active dialog")
+                elif "error" in result:
+                    print(f"Error: {result['error']}")
+                else:
+                    dialogs = result.get("dialogs", [])
+                    for dialog in dialogs:
+                        print(f"Dialog: {dialog['type']} (id: {dialog['id']})")
+                        if dialog.get("title"):
+                            print(f"  Title: {dialog['title']}")
+                        options = dialog.get("options", [])
+                        if options:
+                            print(f"\n  Options ({len(options)}):\n")
+                            for opt in options:
+                                idx = opt.get("index", "?")
+                                name = opt.get("name", "(unnamed)")
+                                enabled = opt.get("enabled", True)
+                                status = "" if enabled else " [disabled]"
+                                print(f"    {idx}: {name}{status}")
+                        else:
+                            print("  (no options)")
+                        print()
+
+        elif cmd == "call":
+            if len(sys.argv) < 3:
+                print("Usage: simctl call <sim name or id>")
+                sys.exit(1)
+            target_arg = sys.argv[2]
+
+            # If numeric, use directly
+            if target_arg.isdigit():
+                target_id = int(target_arg)
+            else:
+                # Search by name in all sims (not just nearby)
+                result = send_cmd("get_sims")
+                if "error" in result:
+                    print(f"Error: {result['error']}")
+                    sys.exit(1)
+
+                query = target_arg.lower()
+                matches = [s for s in result.get("sims", [])
+                          if query in s["first_name"].lower() or query in s["last_name"].lower()]
+
+                if not matches:
+                    print(f"No sim matching '{target_arg}'")
+                    sys.exit(1)
+                if len(matches) > 1:
+                    print(f"Multiple sims match '{target_arg}':\n")
+                    for s in matches:
+                        print(f"  {s['id']:>20}  {s['first_name']} {s['last_name']}")
+                    print("\nBe more specific.")
+                    sys.exit(1)
+
+                target_id = matches[0]["id"]
+                print(f"Calling: {matches[0]['first_name']} {matches[0]['last_name']}")
+
+            result = send_cmd("phone_call", target_id=target_id)
+            if result.get("success"):
+                print(f"Started call with {result.get('target')}")
+            else:
+                print(f"Error: {result.get('error', 'Unknown error')}")
+
+        elif cmd == "careers":
+            result = send_cmd("list_careers")
+            if "error" in result:
+                print(f"Error: {result['error']}")
+            else:
+                careers = result.get("careers", [])
+                print(f"Available careers ({len(careers)}):\n")
+                for c in careers:
+                    print(f"  {c['id']:>12}  {c['name']}")
+
+        elif cmd == "career":
+            if len(sys.argv) < 3:
+                print("Usage: simctl career <name or id>")
+                print("Examples: simctl career painter, simctl career 12345")
+                sys.exit(1)
+            career_arg = sys.argv[2]
+
+            # If numeric, use directly
+            if career_arg.isdigit():
+                career_id = int(career_arg)
+                career_name = None
+            else:
+                # Search by name
+                result = send_cmd("list_careers")
+                if "error" in result:
+                    print(f"Error: {result['error']}")
+                    sys.exit(1)
+
+                query = career_arg.lower()
+                matches = [c for c in result.get("careers", [])
+                          if query in c["name"].lower()]
+
+                if not matches:
+                    print(f"No career matching '{career_arg}'")
+                    sys.exit(1)
+                if len(matches) > 1:
+                    print(f"Multiple careers match '{career_arg}':\n")
+                    for c in matches:
+                        print(f"  {c['id']:>12}  {c['name']}")
+                    print("\nBe more specific.")
+                    sys.exit(1)
+
+                career_id = matches[0]["id"]
+                career_name = matches[0]["name"]
+                print(f"Found: {career_name}")
+
+            result = send_cmd("select_career", career_id=career_id)
+            if result.get("success"):
+                print(f"Joined career: {result.get('career')}")
+            else:
+                print(f"Error: {result.get('error', 'Unknown error')}")
+
+        elif cmd == "raw":
+            # Send raw JSON for testing
+            if len(sys.argv) < 3:
+                print("Usage: simctl raw '<json>'")
+                sys.exit(1)
+            request = json.loads(sys.argv[2])
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.connect(("localhost", 8888))
+                s.send(json.dumps(request).encode() + b"\n")
+                data = s.recv(8192)
+                print_json(json.loads(data.decode()))
+
+        else:
+            print(f"Unknown command: {cmd}")
+            print(__doc__)
+            sys.exit(1)
+
+    except ConnectionRefusedError:
+        print("Error: Cannot connect to simctl server on localhost:8888")
+        print("Make sure the game is running and simctl.start has been executed")
+        sys.exit(1)
+    except Exception as e:
+        print(f"Error: {e}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

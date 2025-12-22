@@ -1,14 +1,10 @@
 """
 Cheat commands for starting/stopping the sim control server.
 
-STABLE FILE - Do not add logic here that needs hot-reloading.
-All handlers and server logic are in handlers.py and simctl_server.py.
-
 Usage in game console:
     simctl.start      - Start the TCP server
     simctl.stop       - Stop the server
     simctl.status     - Check server status
-    simctl.reload     - Hot-reload handlers (no game restart needed)
 """
 from __future__ import annotations
 
@@ -16,6 +12,7 @@ import sims4.commands
 
 # Alarm handle for polling - kept here since it's tied to the stable module
 _alarm_handle = None
+_current_zone_id = None  # Track zone changes
 
 
 def _get_server():
@@ -28,6 +25,18 @@ def _get_handlers():
     """Lazy import to support hot-reload."""
     from simctl.handlers import HANDLERS
     return HANDLERS
+
+
+def _init_events():
+    """Initialize event hooks."""
+    from simctl.events import init_event_hooks
+    return init_event_hooks()
+
+
+def _cleanup_events():
+    """Clean up event hooks."""
+    from simctl.events import cleanup_event_hooks
+    cleanup_event_hooks()
 
 
 def _show_notification(title: str, message: str) -> None:
@@ -52,7 +61,22 @@ def _show_notification(title: str, message: str) -> None:
 
 
 def _poll_callback(_alarm_handle):
-    """Alarm callback - polls the server for events."""
+    """Alarm callback - polls the server and handles zone changes."""
+    global _current_zone_id
+
+    import services
+
+    # Check for zone change
+    zone = services.current_zone()
+    if zone is not None:
+        zone_id = zone.id
+        if _current_zone_id is not None and zone_id != _current_zone_id:
+            # Zone changed - re-init event hooks
+            from simctl.simctl_server import log
+            log(f"Zone changed ({_current_zone_id} -> {zone_id}) - re-registering event hooks")
+            _init_events()
+        _current_zone_id = zone_id
+
     server = _get_server()
     if server.running:
         server.poll()
@@ -69,10 +93,11 @@ def _start_polling():
     import clock
     import services
 
-    interval = clock.interval_in_sim_minutes(0.1)
+    # Use real-time alarm so server keeps running even when game is paused
+    interval = clock.interval_in_real_seconds(0.2)
     owner = services.current_zone()
 
-    _alarm_handle = alarms.add_alarm(
+    _alarm_handle = alarms.add_alarm_real_time(
         owner,
         interval,
         _poll_callback,
@@ -111,6 +136,8 @@ def start_server_command(port: int = 8888, _connection=None):
     try:
         server.start()
         _start_polling()
+        if _init_events():
+            output('Event hooks registered')
         output(f'Sim Control server started on 127.0.0.1:{port}')
         _show_notification('Sim Control', f'Server started on port {port}')
         return True
@@ -130,61 +157,12 @@ def stop_server_command(_connection=None):
         output('Server is not running')
         return True
 
+    _cleanup_events()
     _stop_polling()
     server.stop()
     output('Server stopped')
     _show_notification('Sim Control', 'Server stopped')
     return True
-
-
-@sims4.commands.Command('simctl.reload', command_type=sims4.commands.CommandType.Live)
-def reload_command(_connection=None):
-    """Hot-reload handlers without restarting the game."""
-    output = sims4.commands.CheatOutput(_connection)
-
-    import importlib
-
-    server = _get_server()
-    was_running = server.running
-    port = server.port
-
-    # Stop if running
-    if was_running:
-        _stop_polling()
-        server.stop()
-        output('Stopped server for reload')
-
-    try:
-        # Reload the modules
-        import simctl.handlers
-        import simctl.simctl_server
-
-        importlib.reload(simctl.simctl_server)
-        output('Reloaded: simctl_server')
-
-        importlib.reload(simctl.handlers)
-        output('Reloaded: handlers')
-
-        # Restart if it was running
-        if was_running:
-            server = _get_server()  # Get fresh server instance
-            server.port = port
-
-            for action, handler in _get_handlers().items():
-                server.register_handler(action, handler)
-
-            server.start()
-            _start_polling()
-            output(f'Server restarted on port {port}')
-
-        output('Reload complete!')
-        return True
-
-    except Exception as e:
-        import traceback
-        output(f'Reload failed: {e}')
-        output(traceback.format_exc())
-        return False
 
 
 @sims4.commands.Command('simctl.status', command_type=sims4.commands.CommandType.Live)
@@ -222,8 +200,5 @@ def help_command(_connection=None):
     output('  say               - Show notification (message, title)')
     output('  set_active_sim    - Switch sim (sim_id)')
     output('  push_interaction  - Queue interaction')
-    output('')
-    output('Dev:')
-    output('  simctl.reload     - Hot-reload handlers')
 
     return True

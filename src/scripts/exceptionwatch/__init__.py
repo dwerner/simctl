@@ -11,11 +11,14 @@ _started = False
 def _on_zone_load(zone):
     """Called when zone finishes loading."""
     global _started
-    if _started:
-        return
-    _started = True
+    from exceptionwatch.watcher import start_watching, console_log
 
-    from exceptionwatch.watcher import start_watching
+    if _started:
+        console_log("Zone loaded - already watching")
+        return
+
+    _started = True
+    console_log("Zone loaded - auto-starting exception watcher")
     start_watching()
 
 

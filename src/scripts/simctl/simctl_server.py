@@ -13,16 +13,39 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 # Log file path - in the user data directory
-LOG_FILE = Path(__file__).parent.parent.parent.parent / "user-data" / "simctl.log"
+def _get_log_path() -> Path:
+    """Get log file path, handling running from zip."""
+    try:
+        import paths
+        return Path(paths.get_user_dir()) / "simctl.log"
+    except Exception:
+        # Fallback
+        return Path.home() / "Documents" / "Electronic Arts" / "The Sims 4" / "simctl.log"
+
+LOG_FILE = _get_log_path()
 
 
 def log(msg: str) -> None:
-    """Append a timestamped message to the log file."""
+    """Log a message to both file and game console."""
+    timestamp = datetime.now().strftime("%H:%M:%S")
+    formatted = f"[{timestamp}] {msg}"
+
+    # Write to log file
     try:
-        timestamp = datetime.now().strftime("%H:%M:%S")
         with open(LOG_FILE, "a") as f:
-            f.write(f"[{timestamp}] {msg}\n")
+            f.write(f"{formatted}\n")
             f.flush()
+    except Exception:
+        pass
+
+    # Write to game console
+    try:
+        import services
+        import sims4.commands
+        client = services.client_manager().get_first_client()
+        if client:
+            output = sims4.commands.CheatOutput(client.id)
+            output(f"[simctl] {msg}")
     except Exception:
         pass
 
@@ -114,7 +137,7 @@ class SimControlServer:
             conn.setblocking(False)
             self.selector.register(conn, selectors.EVENT_READ, data=addr)
             self._buffers[conn] = b''
-            log(f"Client connected: {addr}")
+            log(f"Client connected from {addr[0]}:{addr[1]}")
         except Exception as e:
             log(f"Accept error: {e}")
 
@@ -146,11 +169,12 @@ class SimControlServer:
             self._buffers[sock] = buf
 
             if line.strip():
-                response = self._handle_request(line)
-                self._send_response(sock, response)
+                response = self._handle_request(line, sock)
+                if response is not None:  # None means don't respond (watch mode)
+                    self._send_response(sock, response)
 
-    def _handle_request(self, data: bytes) -> Dict[str, Any]:
-        """Parse and handle a request."""
+    def _handle_request(self, data: bytes, sock: socket.socket = None) -> Optional[Dict[str, Any]]:
+        """Parse and handle a request. Returns None for watch mode (no response)."""
         try:
             request = json.loads(data.decode('utf-8'))
         except json.JSONDecodeError as e:
@@ -161,6 +185,15 @@ class SimControlServer:
         if not action:
             log("Request missing action field")
             return {'error': 'Missing "action" field'}
+
+        # Special handling for watch mode
+        if action == 'watch':
+            log("Client entering watch mode")
+            from simctl.events import add_watcher
+            add_watcher(sock)
+            # Send acknowledgment, then keep connection open
+            self._send_response(sock, {'watching': True})
+            return None  # Don't send another response
 
         log(f"Request: {action}")
         handler = self.handlers.get(action)
@@ -186,7 +219,23 @@ class SimControlServer:
 
     def _close_client(self, sock: socket.socket) -> None:
         """Close a client connection."""
-        log("Client disconnected")
+        # Get address for logging before we lose it
+        addr = "unknown"
+        try:
+            key = self.selector.get_key(sock)
+            if key and key.data:
+                addr = f"{key.data[0]}:{key.data[1]}"
+        except Exception:
+            pass
+
+        log(f"Client disconnected: {addr}")
+
+        # Remove from watchers if watching
+        try:
+            from simctl.events import remove_watcher
+            remove_watcher(sock)
+        except Exception:
+            pass
         try:
             self.selector.unregister(sock)
         except Exception:

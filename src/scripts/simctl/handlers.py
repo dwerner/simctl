@@ -51,13 +51,21 @@ def handle_get_sims(request: Dict[str, Any]) -> Dict[str, Any]:
             sim_data['household'] = sim_info.household.name
             sim_data['household_id'] = sim_info.household.id
 
-        # Add mood if sim is instanced
+        # Add mood and position if sim is instanced
         if sim_info.is_instanced():
             sim = sim_info.get_sim_instance()
             if sim:
                 mood = sim_info.get_mood()
                 if mood:
                     sim_data['mood'] = mood.__name__
+                # Add position
+                if hasattr(sim, 'position'):
+                    pos = sim.position
+                    sim_data['position'] = {
+                        'x': pos.x,
+                        'y': pos.y,
+                        'z': pos.z,
+                    }
 
         sims.append(sim_data)
 
@@ -161,10 +169,16 @@ def handle_get_needs(request: Dict[str, Any]) -> Dict[str, Any]:
         return {'error': 'No commodity tracker'}
 
     needs = {}
-    for commodity in tracker:
-        # Filter to just motives (needs)
-        name = commodity.__class__.__name__
-        if 'Motive' in name or 'Commodity_Motive' in name:
+    # Get all commodities and filter by visible flag (indicates UI-shown motives)
+    all_commodities = tracker.get_all_commodities() if hasattr(tracker, 'get_all_commodities') else tracker
+    for commodity in all_commodities:
+        # visible property indicates this is a motive shown in the UI
+        if hasattr(commodity, 'visible') and commodity.visible:
+            # Use stat_type name for cleaner display
+            if hasattr(commodity, 'stat_type') and commodity.stat_type:
+                name = commodity.stat_type.__name__
+            else:
+                name = commodity.__class__.__name__
             needs[name] = {
                 'value': commodity.get_value(),
                 'min': commodity.min_value,
@@ -213,13 +227,20 @@ def handle_push_interaction(request: Dict[str, Any]) -> Dict[str, Any]:
     if not sim.queue.can_queue_visible_interaction():
         return {'error': 'Interaction queue is full'}
 
-    # Get target object if specified
+    # Get target object or sim if specified
     target = None
     if target_id:
+        # Try object manager first
         object_manager = services.object_manager()
         target = object_manager.get(target_id)
+        # If not found, try sim info manager (for sim targets)
         if target is None:
-            return {'error': f'Target object {target_id} not found'}
+            sim_info_manager = services.sim_info_manager()
+            target_sim_info = sim_info_manager.get(target_id)
+            if target_sim_info and target_sim_info.is_instanced():
+                target = target_sim_info.get_sim_instance()
+        if target is None:
+            return {'error': f'Target {target_id} not found'}
 
     # Get interaction affordance
     affordance_manager = services.get_instance_manager(sims4.resources.Types.INTERACTION)
@@ -374,26 +395,36 @@ def handle_search_interactions(request: Dict[str, Any]) -> Dict[str, Any]:
 
     query = request.get('query', '').lower()
     limit = request.get('limit', 20)
+    exact_only = request.get('exact', False)
 
     if not query:
         return {'error': 'Missing query'}
 
-    console_log(f"search_interactions: {query}")
+    console_log(f"search_interactions: {query} (exact={exact_only})")
 
     affordance_manager = services.get_instance_manager(sims4.resources.Types.INTERACTION)
     if affordance_manager is None:
         return {'error': 'No affordance manager'}
 
-    results = []
+    exact_matches = []
+    partial_matches = []
     for affordance in affordance_manager.types.values():
         name = affordance.__name__
-        if query in name.lower():
-            results.append({
+        name_lower = name.lower()
+        if name_lower == query:
+            exact_matches.append({
                 'id': affordance.guid64 if hasattr(affordance, 'guid64') else None,
                 'name': name,
             })
-            if len(results) >= limit:
-                break
+        elif not exact_only and query in name_lower:
+            partial_matches.append({
+                'id': affordance.guid64 if hasattr(affordance, 'guid64') else None,
+                'name': name,
+            })
+
+    # Return exact matches first, then partial matches (if not exact_only)
+    results = exact_matches + partial_matches
+    results = results[:limit]
 
     return {'interactions': results, 'count': len(results)}
 
@@ -468,6 +499,536 @@ def handle_cancel_interactions(request: Dict[str, Any]) -> Dict[str, Any]:
     return {'success': True, 'sim': f'{sim_info.first_name} {sim_info.last_name}'}
 
 
+def handle_get_time(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Get current game time."""
+    import services
+
+    time_service = services.time_service()
+    if time_service is None:
+        return {'error': 'No time service'}
+
+    now = time_service.sim_now
+
+    days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+
+    return {
+        'hour': now.hour(),
+        'minute': now.minute(),
+        'day': now.day(),
+        'day_name': days[now.day() % 7],
+        'week': now.week(),
+        'is_day': time_service.is_day_time(),
+    }
+
+
+def handle_get_mood(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Get current mood for a sim."""
+    import services
+
+    sim_id = request.get('sim_id')
+
+    client = services.client_manager().get_first_client()
+    if client is None:
+        return {'error': 'No client found'}
+
+    if sim_id:
+        sim_info_manager = services.sim_info_manager()
+        sim_info = sim_info_manager.get(sim_id)
+    else:
+        sim_info = client.active_sim_info
+
+    if sim_info is None:
+        return {'error': 'Sim not found'}
+
+    mood = sim_info.get_mood()
+    mood_intensity = sim_info.get_mood_intensity()
+
+    return {
+        'sim_id': sim_info.sim_id,
+        'sim_name': f'{sim_info.first_name} {sim_info.last_name}',
+        'mood': mood.__name__ if mood else 'Unknown',
+        'intensity': mood_intensity,
+    }
+
+
+def handle_get_relationships(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Get relationships for a sim."""
+    import services
+
+    sim_id = request.get('sim_id')
+
+    client = services.client_manager().get_first_client()
+    if client is None:
+        return {'error': 'No client found'}
+
+    if sim_id:
+        sim_info_manager = services.sim_info_manager()
+        sim_info = sim_info_manager.get(sim_id)
+    else:
+        sim_info = client.active_sim_info
+
+    if sim_info is None:
+        return {'error': 'Sim not found'}
+
+    rel_tracker = sim_info.relationship_tracker
+    if rel_tracker is None:
+        return {'error': 'No relationship tracker'}
+
+    relationships = []
+    sim_info_manager = services.sim_info_manager()
+
+    # Try to get has_met relationship bit for checking
+    has_met_bit = None
+    try:
+        import sims4.resources
+        bit_manager = services.get_instance_manager(sims4.resources.Types.RELATIONSHIP_BIT)
+        # Search for has_met bit - try multiple patterns
+        for bit in bit_manager.types.values():
+            name = getattr(bit, '__name__', '') or ''
+            # Check for various has_met patterns
+            if 'has_met' in name.lower() or 'hasmet' in name.lower() or name == 'has_met':
+                has_met_bit = bit
+                break
+        # If not found by name, try getting by common tuning ID (16650 is typical)
+        if has_met_bit is None:
+            has_met_bit = bit_manager.get(16650)
+    except Exception:
+        pass
+
+    for rel in rel_tracker:
+        target_sim_id = rel.get_other_sim_id(sim_info.sim_id) if hasattr(rel, 'get_other_sim_id') else None
+        if target_sim_id:
+            target_info = sim_info_manager.get(target_sim_id)
+            if target_info:
+                # Get relationship score
+                rel_score = rel.get_relationship_score(sim_info.sim_id, target_sim_id) if hasattr(rel, 'get_relationship_score') else 0
+                # Check has_met bit
+                has_met = False
+                if has_met_bit:
+                    try:
+                        has_met = rel_tracker.has_bit(target_sim_id, has_met_bit)
+                    except Exception:
+                        pass
+                relationships.append({
+                    'sim_id': target_sim_id,
+                    'name': f'{target_info.first_name} {target_info.last_name}',
+                    'score': rel_score,
+                    'has_met': has_met,
+                })
+
+    return {
+        'sim_id': sim_info.sim_id,
+        'sim_name': f'{sim_info.first_name} {sim_info.last_name}',
+        'relationships': relationships,
+        'count': len(relationships),
+    }
+
+
+def handle_get_speed(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Get current game speed and state."""
+    import services
+    from clock import ClockSpeedMode
+
+    clock = services.game_clock_service()
+    if clock is None:
+        return {'error': 'No clock service'}
+
+    zone = services.current_zone()
+
+    speed = clock.clock_speed
+    speed_names = {
+        ClockSpeedMode.PAUSED: 'paused',
+        ClockSpeedMode.NORMAL: 'normal',
+        ClockSpeedMode.SPEED2: 'speed2',
+        ClockSpeedMode.SPEED3: 'speed3',
+        ClockSpeedMode.SUPER_SPEED3: 'super_speed3',
+    }
+
+    return {
+        'speed': speed_names.get(speed, str(speed)),
+        'speed_value': int(speed),
+        'paused': speed == ClockSpeedMode.PAUSED,
+        'build_mode': zone.is_in_build_buy if zone else False,
+    }
+
+
+def _extract_dialog_info(dialog_id, dialog) -> Dict[str, Any]:
+    """Extract info from a dialog object."""
+    dialog_info = {
+        'id': dialog_id,
+        'type': dialog.__class__.__name__,
+    }
+
+    # Try to get dialog title/text
+    if hasattr(dialog, 'title') and dialog.title:
+        try:
+            dialog_info['title'] = str(dialog.title())
+        except Exception:
+            pass
+
+    # Try to get picker rows/options
+    options = []
+
+    # Check for picker_rows (standard picker dialogs)
+    rows = None
+    if hasattr(dialog, 'picker_rows'):
+        rows = dialog.picker_rows
+    elif hasattr(dialog, '_picker_rows'):
+        rows = dialog._picker_rows
+
+    if rows:
+        for idx, row in enumerate(rows):
+            option = {'index': idx}
+            if hasattr(row, 'name') and row.name:
+                try:
+                    option['name'] = str(row.name)
+                except Exception:
+                    option['name'] = repr(row.name)
+            if hasattr(row, 'row_description') and row.row_description:
+                try:
+                    option['description'] = str(row.row_description)
+                except Exception:
+                    pass
+            if hasattr(row, 'is_enable'):
+                option['enabled'] = row.is_enable
+            if hasattr(row, 'tag'):
+                option['tag'] = str(row.tag) if row.tag else None
+            if hasattr(row, 'option_id'):
+                option['option_id'] = row.option_id
+            options.append(option)
+
+    dialog_info['options'] = options
+    dialog_info['option_count'] = len(options)
+    return dialog_info
+
+
+def handle_get_dialog(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Get the currently open dialog and its options."""
+    import services
+
+    console_log("get_dialog")
+
+    dialogs = []
+
+    # Method 1: Check ui_dialog_service._active_dialogs (button dialogs)
+    ui_dialog_service = services.ui_dialog_service()
+    if ui_dialog_service:
+        active_dialogs = getattr(ui_dialog_service, '_active_dialogs', {})
+        for dialog_id, dialog in active_dialogs.items():
+            dialogs.append(_extract_dialog_info(dialog_id, dialog))
+
+    # Method 2: Check running interaction for picker dialog
+    client = services.client_manager().get_first_client()
+    if client and client.active_sim_info:
+        sim_info = client.active_sim_info
+        if sim_info.is_instanced():
+            sim = sim_info.get_sim_instance()
+            if sim and sim.queue and sim.queue.running:
+                interaction = sim.queue.running
+                console_log(f"Running interaction: {interaction.__class__.__name__}")
+                # Check for picker dialog on interaction
+                picker_dialog = getattr(interaction, '_dialog', None)
+                console_log(f"_dialog: {picker_dialog}")
+                if picker_dialog is None:
+                    picker_dialog = getattr(interaction, '_picker_dialog', None)
+                    console_log(f"_picker_dialog: {picker_dialog}")
+                if picker_dialog:
+                    console_log(f"Found picker on interaction: {type(picker_dialog)}")
+                    dialogs.append(_extract_dialog_info(id(picker_dialog), picker_dialog))
+
+    if not dialogs:
+        return {'dialog': None, 'message': 'No active dialog'}
+
+    return {
+        'dialogs': dialogs,
+        'count': len(dialogs),
+    }
+
+
+def handle_dialog_select(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Select an option from the current dialog."""
+    import services
+
+    option_index = request.get('index')
+    dialog_id = request.get('dialog_id')
+
+    console_log(f"dialog_select: index={option_index}, dialog_id={dialog_id}")
+
+    ui_dialog_service = services.ui_dialog_service()
+    if ui_dialog_service is None:
+        return {'error': 'No UI dialog service'}
+
+    active_dialogs = getattr(ui_dialog_service, '_active_dialogs', {})
+    if not active_dialogs:
+        return {'error': 'No active dialog'}
+
+    # Find the dialog
+    dialog = None
+    if dialog_id:
+        dialog = active_dialogs.get(dialog_id)
+    else:
+        # Use the most recent dialog
+        if active_dialogs:
+            dialog_id = max(active_dialogs.keys())
+            dialog = active_dialogs[dialog_id]
+
+    if dialog is None:
+        return {'error': f'Dialog {dialog_id} not found'}
+
+    # Get the picker rows
+    picker_rows = None
+    if hasattr(dialog, 'picker_rows'):
+        picker_rows = dialog.picker_rows
+    elif hasattr(dialog, '_picker_rows'):
+        picker_rows = dialog._picker_rows
+
+    if picker_rows is None or len(picker_rows) == 0:
+        return {'error': 'Dialog has no picker rows'}
+
+    if option_index is None:
+        return {'error': 'Missing index parameter'}
+
+    if option_index < 0 or option_index >= len(picker_rows):
+        return {'error': f'Index {option_index} out of range (0-{len(picker_rows)-1})'}
+
+    # Get the selected row
+    selected_row = picker_rows[option_index]
+    tag = getattr(selected_row, 'tag', None)
+
+    # Try to simulate selection
+    try:
+        # Method 1: Use dialog_respond if available
+        if hasattr(ui_dialog_service, 'dialog_respond'):
+            # For picker dialogs, responding with the option_id or index
+            option_id = getattr(selected_row, 'option_id', option_index)
+            ui_dialog_service.dialog_respond(dialog_id, option_id)
+            console_log(f"dialog_respond: {dialog_id}, {option_id}")
+            return {
+                'success': True,
+                'method': 'dialog_respond',
+                'dialog_id': dialog_id,
+                'index': option_index,
+                'option_id': option_id,
+            }
+
+        # Method 2: Call respond directly on dialog
+        if hasattr(dialog, 'respond'):
+            option_id = getattr(selected_row, 'option_id', option_index)
+            dialog.respond(option_id)
+            console_log(f"dialog.respond: {option_id}")
+            return {
+                'success': True,
+                'method': 'dialog.respond',
+                'dialog_id': dialog_id,
+                'index': option_index,
+            }
+
+        # Method 3: Try on_choice_selected if it exists (for picker interactions)
+        if hasattr(dialog, '_on_picker_selected'):
+            dialog._on_picker_selected(dialog)
+            return {
+                'success': True,
+                'method': '_on_picker_selected',
+                'dialog_id': dialog_id,
+                'index': option_index,
+            }
+
+        return {'error': 'No method available to respond to dialog'}
+
+    except Exception as e:
+        console_log(f"dialog_select error: {e}")
+        return {'error': str(e)}
+
+
+def handle_set_speed(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Set game speed. speed can be: 'pause', 'normal', 'speed2', 'speed3' or 0-3."""
+    import services
+    from clock import ClockSpeedMode
+
+    speed_arg = request.get('speed')
+    if speed_arg is None:
+        return {'error': 'Missing speed parameter'}
+
+    # Map string names to ClockSpeedMode
+    speed_map = {
+        'pause': ClockSpeedMode.PAUSED,
+        'paused': ClockSpeedMode.PAUSED,
+        'normal': ClockSpeedMode.NORMAL,
+        'play': ClockSpeedMode.NORMAL,
+        'speed2': ClockSpeedMode.SPEED2,
+        'fast': ClockSpeedMode.SPEED2,
+        'speed3': ClockSpeedMode.SPEED3,
+        'fastest': ClockSpeedMode.SPEED3,
+    }
+
+    if isinstance(speed_arg, str):
+        speed = speed_map.get(speed_arg.lower())
+        if speed is None:
+            return {'error': f'Unknown speed: {speed_arg}', 'valid': list(speed_map.keys())}
+    elif isinstance(speed_arg, int):
+        if speed_arg < 0 or speed_arg > 3:
+            return {'error': f'Speed must be 0-3, got {speed_arg}'}
+        speed = ClockSpeedMode(speed_arg)
+    else:
+        return {'error': 'speed must be string or int'}
+
+    clock = services.game_clock_service()
+    if clock is None:
+        return {'error': 'No clock service'}
+
+    success = clock.set_clock_speed(speed)
+    console_log(f"set_speed: {speed.name} -> {'ok' if success else 'failed'}")
+
+    return {
+        'success': success,
+        'speed': speed.name.lower(),
+    }
+
+
+def handle_list_careers(request: Dict[str, Any]) -> Dict[str, Any]:
+    """List available careers."""
+    import services
+    import sims4.resources
+
+    console_log("list_careers")
+
+    career_manager = services.get_instance_manager(sims4.resources.Types.CAREER)
+    if career_manager is None:
+        return {'error': 'No career manager'}
+
+    careers = []
+    for career in career_manager.types.values():
+        career_info = {
+            'id': career.guid64 if hasattr(career, 'guid64') else None,
+            'name': career.__name__,
+        }
+        # Get display name if available
+        if hasattr(career, 'career_name') and career.career_name:
+            try:
+                career_info['display_name'] = str(career.career_name)
+            except Exception:
+                pass
+        # Get starting track
+        if hasattr(career, 'start_track') and career.start_track:
+            career_info['start_track_id'] = career.start_track.guid64 if hasattr(career.start_track, 'guid64') else None
+        careers.append(career_info)
+
+    return {'careers': careers, 'count': len(careers)}
+
+
+def handle_select_career(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Select a career for a sim (bypasses career picker UI)."""
+    import services
+    import sims4.resources
+    import sims4.commands
+
+    career_id = request.get('career_id')
+    if career_id is None:
+        return {'error': 'Missing career_id'}
+
+    console_log(f"select_career: {career_id}")
+
+    # Get active sim
+    client = services.client_manager().get_first_client()
+    if client is None:
+        return {'error': 'No client found'}
+    sim_info = client.active_sim_info
+    if sim_info is None:
+        return {'error': 'No active sim'}
+
+    # Get the career
+    career_manager = services.get_instance_manager(sims4.resources.Types.CAREER)
+    career = career_manager.get(career_id)
+    if career is None:
+        return {'error': f'Career {career_id} not found'}
+
+    # Get start track
+    if not hasattr(career, 'start_track') or career.start_track is None:
+        return {'error': f'Career {career.__name__} has no start track'}
+
+    track_id = career.start_track.guid64
+
+    # Execute the select_career command
+    # careers.select_career sim_id career_id track_id level
+    cmd = f"careers.select_career {sim_info.sim_id} {career_id} {track_id} 1"
+    console_log(f"Executing: {cmd}")
+
+    try:
+        sims4.commands.execute(cmd, client.id)
+        return {
+            'success': True,
+            'career': career.__name__,
+            'sim': f'{sim_info.first_name} {sim_info.last_name}',
+        }
+    except Exception as e:
+        return {'error': str(e)}
+
+
+def handle_phone_call(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Make a phone call to a sim (works for sims not on lot)."""
+    import services
+    import sims4.resources
+    from interactions.context import InteractionContext
+    from interactions.priority import Priority
+
+    target_id = request.get('target_id')
+    if not target_id:
+        return {'error': 'Missing target_id'}
+
+    # Get client and active sim
+    client = services.client_manager().get_first_client()
+    if client is None:
+        return {'error': 'No client found'}
+
+    sim_info = client.active_sim_info
+    if sim_info is None or not sim_info.is_instanced():
+        return {'error': 'Active sim not available'}
+
+    sim = sim_info.get_sim_instance()
+
+    # Get target sim_info (doesn't need to be instanced for phone calls)
+    sim_info_manager = services.sim_info_manager()
+    target_sim_info = sim_info_manager.get(target_id)
+    if target_sim_info is None:
+        return {'error': f'Sim {target_id} not found'}
+
+    # Get phone_Chat interaction (ID 13784)
+    affordance_manager = services.get_instance_manager(sims4.resources.Types.INTERACTION)
+    phone_chat = affordance_manager.get(13784)
+    if phone_chat is None:
+        return {'error': 'phone_Chat interaction not found'}
+
+    # Create context with target_sim_id for phone calls
+    context = InteractionContext(
+        sim,
+        InteractionContext.SOURCE_SCRIPT_WITH_USER_INTENT,
+        Priority.High,
+        client=client,
+        target_sim_id=target_id
+    )
+
+    # For phone interactions to non-instanced sims, we need the sim's phone as target
+    # The target_sim_id in context tells the interaction who to call
+    if target_sim_info.is_instanced():
+        target = target_sim_info.get_sim_instance()
+    else:
+        # Use the caller's phone or sim as target, context has target_sim_id
+        target = sim
+
+    result = sim.push_super_affordance(phone_chat, target, context)
+
+    if result:
+        target_name = f'{target_sim_info.first_name} {target_sim_info.last_name}'
+        console_log(f"phone call: {sim_info.first_name} -> {target_name}")
+        return {
+            'success': True,
+            'target': target_name,
+            'target_id': target_id,
+        }
+    else:
+        return {'error': f'Failed to start call: {result}'}
+
+
 # Handler registry
 HANDLERS = {
     'ping': handle_ping,
@@ -482,4 +1043,14 @@ HANDLERS = {
     'cancel_interactions': handle_cancel_interactions,
     'say': handle_say,
     'set_active_sim': handle_set_active_sim,
+    'get_time': handle_get_time,
+    'get_mood': handle_get_mood,
+    'get_relationships': handle_get_relationships,
+    'get_speed': handle_get_speed,
+    'set_speed': handle_set_speed,
+    'get_dialog': handle_get_dialog,
+    'dialog_select': handle_dialog_select,
+    'list_careers': handle_list_careers,
+    'select_career': handle_select_career,
+    'phone_call': handle_phone_call,
 }
