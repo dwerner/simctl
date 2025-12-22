@@ -1134,6 +1134,96 @@ def handle_phone_call(request: Dict[str, Any]) -> Dict[str, Any]:
         return {'error': f'Failed to start call: {result}'}
 
 
+def handle_chain(request: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Chain a sequence of interactions with automatic follow-up.
+
+    Each action executes when the previous one completes.
+    Uses callbacks to push next action immediately (no round-trip latency).
+
+    Request:
+        sequence: List of interaction names/IDs
+        target_id: Target sim/object ID
+        socket: (optional) Socket to send status updates to
+    """
+    from simctl.events import register_callback
+
+    sequence = request.get('sequence', [])
+    target_id = request.get('target_id')
+    socket = request.get('socket')
+
+    if not sequence:
+        return {'error': 'Empty sequence'}
+
+    # Resolve each interaction in sequence to ID
+    resolved = []
+    for item in sequence:
+        if isinstance(item, int):
+            resolved.append({'id': item, 'name': str(item)})
+        else:
+            # Search for interaction by name
+            search_result = handle_search_interactions({'query': item, 'limit': 1, 'exact': True})
+            matches = search_result.get('interactions', [])
+            if not matches:
+                # Try non-exact
+                search_result = handle_search_interactions({'query': item, 'limit': 1})
+                matches = search_result.get('interactions', [])
+            if not matches:
+                return {'error': f"Interaction '{item}' not found"}
+            resolved.append({'id': matches[0]['id'], 'name': matches[0]['name']})
+
+    if not resolved:
+        return {'error': 'No valid interactions in sequence'}
+
+    # Push ALL interactions at once - game queues them
+    # This keeps them in the same social context
+    pushed = []
+    for i, item in enumerate(resolved):
+        console_log(f"chain: pushing interaction {i+1}/{len(resolved)}: {item['name']}")
+        push_result = handle_push_interaction({
+            'interaction_id': item['id'],
+            'target_id': target_id
+        })
+        console_log(f"chain: push_result = {push_result}")
+        if push_result.get('success'):
+            pushed.append(item['name'])
+        else:
+            console_log(f"chain: push failed for {item['name']}: {push_result.get('error')}")
+            # Don't fail the whole chain, just log it
+            break
+
+    if not pushed:
+        return {'error': 'Failed to push any interactions'}
+
+    return {
+        'success': True,
+        'pushed': pushed,
+        'total': len(resolved),
+        'queued': len(pushed)
+    }
+
+
+def handle_reload(request: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Reload simctl modules from source files.
+
+    Request:
+        module: (optional) Specific module to reload, or all if not specified
+
+    Reload happens on next poll cycle (after response sent) so socket stays alive.
+    """
+    from simctl.simctl_server import schedule_reload
+
+    module_name = request.get('module')
+
+    if module_name:
+        schedule_reload([module_name])
+        return {'success': True, 'scheduled': [module_name]}
+    else:
+        schedule_reload()  # All modules
+        return {'success': True, 'scheduled': ['reloadtest', 'events', 'handlers']}
+
+
 # Handler registry
 HANDLERS = {
     'ping': handle_ping,
@@ -1160,5 +1250,6 @@ HANDLERS = {
     'phone_call': handle_phone_call,
     'list_lots': handle_list_lots,
     'travel': handle_travel,
-    'introduce': handle_introduce,
+    'chain': handle_chain,
+    'reload': handle_reload,
 }

@@ -45,3 +45,23 @@ interactions:
 
   # Travel
   home: sim-gohome
+
+# Interaction sequences for chain command
+# Usage: simctl chain <sequence> <target>
+#        simctl chain <target> <action> [action ...]
+sequences:
+  # Social sequences
+  befriend:
+    - greet
+    - joke
+    - joke
+    - joke
+  meet:
+    - greet
+    - intro
+    - joke
+  flirt:
+    - greet
+    - flirtintro
+    - joke
+    - joke

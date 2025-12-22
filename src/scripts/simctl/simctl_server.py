@@ -250,6 +250,9 @@ class SimControlServer:
 # Global server instance
 _server: Optional[SimControlServer] = None
 
+# Pending reload request - processed after response sent
+_pending_reload: Optional[Dict[str, Any]] = None
+
 
 def get_server() -> SimControlServer:
     """Get or create the global server instance."""
@@ -257,3 +260,74 @@ def get_server() -> SimControlServer:
     if _server is None:
         _server = SimControlServer()
     return _server
+
+
+def schedule_reload(modules: list = None) -> None:
+    """Schedule a reload to happen on next poll (after response sent)."""
+    global _pending_reload
+    _pending_reload = {'modules': modules or ['reloadtest', 'events', 'handlers']}
+
+
+def process_pending_reload() -> Optional[Dict[str, Any]]:
+    """Process pending reload if any. Returns result or None."""
+    global _pending_reload
+    if _pending_reload is None:
+        return None
+
+    modules = _pending_reload.get('modules', [])
+    _pending_reload = None
+
+    import sys
+    import os
+
+    dev_path = "/home/dan/Development/sims4/src/scripts/simctl"
+    reloaded = []
+    errors = []
+
+    for name in modules:
+        full_name = f"simctl.{name}"
+        source_file = os.path.join(dev_path, f"{name}.py")
+
+        if not os.path.exists(source_file):
+            errors.append(f"Source not found: {source_file}")
+            continue
+
+        try:
+            with open(source_file, 'r') as f:
+                source = f.read()
+
+            code = compile(source, source_file, 'exec')
+
+            if full_name in sys.modules:
+                module = sys.modules[full_name]
+                module.__dict__.clear()
+                module.__dict__['__name__'] = full_name
+                module.__dict__['__file__'] = source_file
+                exec(code, module.__dict__)
+                reloaded.append(full_name)
+                log(f"Reloaded: {full_name}")
+            else:
+                errors.append(f"Module {full_name} not loaded")
+        except Exception as e:
+            errors.append(f"Failed to reload {full_name}: {e}")
+            log(f"Reload error: {e}")
+
+    # Re-init event hooks after reload
+    try:
+        from simctl.events import init_event_hooks
+        init_event_hooks()
+        log("Event hooks re-initialized")
+    except Exception as e:
+        errors.append(f"Failed to init event hooks: {e}")
+
+    # Re-register handlers
+    try:
+        from simctl.handlers import HANDLERS
+        server = get_server()
+        for action, handler in HANDLERS.items():
+            server.register_handler(action, handler)
+        log(f"Re-registered {len(HANDLERS)} handlers")
+    except Exception as e:
+        errors.append(f"Failed to re-register handlers: {e}")
+
+    return {'reloaded': reloaded, 'errors': errors}

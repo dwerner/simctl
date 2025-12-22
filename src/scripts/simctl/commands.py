@@ -81,6 +81,10 @@ def _poll_callback(_alarm_handle):
     if server.running:
         server.poll()
 
+    # Process any pending reload (after response sent)
+    from simctl.simctl_server import process_pending_reload
+    process_pending_reload()
+
 
 def _start_polling():
     """Start the alarm that polls the server."""
@@ -179,6 +183,134 @@ def status_command(_connection=None):
         output('Server is not running')
         output('Start with: simctl.start')
 
+    return True
+
+
+@sims4.commands.Command('simctl.reloadtest', command_type=sims4.commands.CommandType.Live)
+def reloadtest_command(_connection=None):
+    """Test the reload module - shows current message."""
+    output = sims4.commands.CheatOutput(_connection)
+    try:
+        from simctl import reloadtest
+        result = reloadtest.test_reload()
+        output(f"Message: {result['message']}")
+        output(f"Version: {result['version']}")
+    except Exception as e:
+        output(f"Error: {e}")
+    return True
+
+
+@sims4.commands.Command('simctl.reload', command_type=sims4.commands.CommandType.Live)
+def reload_command(module_name: str = None, _connection=None):
+    """
+    Reload simctl modules from source .py files at runtime.
+
+    Usage:
+        simctl.reload              - reload all simctl modules
+        simctl.reload reloadtest   - reload just reloadtest
+        simctl.reload handlers     - reload just handlers
+
+    Note: Reads from src/scripts/simctl/*.py (not the compiled .ts4script)
+    """
+    console = sims4.commands.CheatOutput(_connection)
+    from simctl.simctl_server import log
+    def output(msg):
+        console(msg)
+        log(msg)
+    output("Starting reload...")
+
+    import sys
+    import os
+
+    # Hardcode dev path for now - simpler
+    dev_path = "/home/dan/Development/sims4/src/scripts/simctl"
+    output(f"Dev path: {dev_path}")
+
+    if not os.path.isdir(dev_path):
+        output(f"Dev path not found!")
+        return False
+
+    if not dev_path:
+        output("No dev path configured. Create Mods/simctl_dev_path.txt with path to src/scripts/simctl")
+        return False
+
+    if not os.path.isdir(dev_path):
+        output(f"Dev path not found: {dev_path}")
+        return False
+
+    modules_to_reload = []
+
+    if module_name:
+        modules_to_reload.append(module_name)
+    else:
+        # Reload in dependency order
+        modules_to_reload = ['reloadtest', 'events', 'handlers']
+
+    for name in modules_to_reload:
+        full_name = f"simctl.{name}"
+        source_file = os.path.join(dev_path, f"{name}.py")
+
+        if not os.path.exists(source_file):
+            output(f"Source not found: {source_file}")
+            continue
+
+        try:
+            # Read and compile source
+            with open(source_file, 'r') as f:
+                source = f.read()
+
+            code = compile(source, source_file, 'exec')
+
+            # Get or create module
+            if full_name in sys.modules:
+                module = sys.modules[full_name]
+                # Clear and re-exec into existing module namespace
+                old_dict = module.__dict__.copy()
+                module.__dict__.clear()
+                module.__dict__['__name__'] = full_name
+                module.__dict__['__file__'] = source_file
+                exec(code, module.__dict__)
+                output(f"Reloaded: {full_name}")
+            else:
+                output(f"Module {full_name} not loaded, skipping")
+                continue
+
+        except Exception as e:
+            output(f"Failed to reload {full_name}: {e}")
+            import traceback
+            for line in traceback.format_exc().split('\n')[:5]:
+                output(line)
+            return False
+
+    # Full server restart to pick up changes
+    server = _get_server()
+    was_running = server.running
+    port = server.port if was_running else 8888
+
+    if was_running:
+        output("Stopping server...")
+        _cleanup_events()
+        _stop_polling()
+        server.stop()
+
+    # Re-init event hooks
+    if _init_events():
+        output("Event hooks registered")
+    else:
+        output("Failed to init event hooks")
+
+    # Re-register handlers and restart
+    if was_running:
+        output("Starting server...")
+        from simctl.handlers import HANDLERS
+        for action, handler in HANDLERS.items():
+            server.register_handler(action, handler)
+        server.start()
+        _start_polling()
+        output(f"Server restarted on port {port}")
+        output(f"Registered {len(HANDLERS)} handlers")
+
+    output("Reload complete")
     return True
 
 

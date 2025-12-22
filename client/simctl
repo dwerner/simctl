@@ -27,6 +27,10 @@ Usage:
 
     simctl watch                    - Stream game events (Ctrl+C to stop)
 
+    simctl chain <target> <actions> - Chain interactions with auto follow-up
+    simctl chain <sequence> <target> - Run a named sequence
+    simctl sequences                - List available sequences
+
     simctl dialog                   - Show current dialog options
     simctl dialog <index>           - Select dialog option by index
 
@@ -35,6 +39,9 @@ Usage:
     simctl travel <zone_id|name>    - Travel to a lot
     simctl careers                  - List available careers
     simctl career <id>              - Join a career by ID
+
+    simctl reload                   - Hot reload all simctl modules
+    simctl reload <module>          - Reload specific module (events, handlers, etc.)
 
 Examples:
     simctl do shower                - Take a shower
@@ -68,7 +75,18 @@ def load_shortcuts() -> dict:
     return {}
 
 
+def load_sequences() -> dict:
+    """Load interaction sequences from yaml."""
+    shortcut_file = Path(__file__).parent / "shortcuts.yaml"
+    if shortcut_file.exists():
+        with open(shortcut_file) as f:
+            data = yaml.safe_load(f)
+            return data.get("sequences", {})
+    return {}
+
+
 SHORTCUTS = load_shortcuts()
+SEQUENCES = load_sequences()
 
 
 def send_cmd(action: str, **kwargs) -> dict:
@@ -658,6 +676,16 @@ def main():
 
             # Resolve target (ID or name)
             target_id = None
+
+            # Auto-target for object interactions when no target specified
+            AUTO_TARGETS = {
+                'sleep': 'bed',
+                'toilet': 'toilet',
+                'shower': 'shower',
+                'eat': 'fridge',
+                'cook': 'fridge',
+            }
+
             if len(sys.argv) > 3:
                 target_arg = sys.argv[3]
                 if target_arg.isdigit():
@@ -675,6 +703,18 @@ def main():
                         sys.exit(1)
                     target_id, target_type = target
                     print(f"Target: {target_arg} ({target_type})")
+            elif interaction_arg in AUTO_TARGETS:
+                # Auto-find target object
+                search_term = AUTO_TARGETS[interaction_arg]
+                objects = send_cmd("get_lot_objects", limit=50)
+                for obj in objects.get("objects", []):
+                    if search_term.lower() in obj.get("name", "").lower():
+                        target_id = obj["id"]
+                        print(f"Auto-target: {obj['name']}")
+                        break
+                if not target_id:
+                    print(f"No {search_term} found on lot")
+                    sys.exit(1)
 
             kwargs = {"interaction_id": interaction_id}
             if target_id:
@@ -714,6 +754,140 @@ def main():
                 print("Available shortcuts:\n")
                 for name, target in SHORTCUTS.items():
                     print(f"  {name:<15} -> {target}")
+
+        elif cmd == "sequences":
+            if not SEQUENCES:
+                print("No sequences defined (check shortcuts.yaml)")
+            else:
+                print("Available sequences:\n")
+                for name, steps in SEQUENCES.items():
+                    steps_str = " -> ".join(steps)
+                    print(f"  {name:<15} {steps_str}")
+
+        elif cmd == "chain":
+            if len(sys.argv) < 3:
+                print("Usage: simctl chain <target> <action> [action ...] [--watch]")
+                print("       simctl chain <sequence> <target> [--watch]")
+                print("")
+                print("Chain interactions with automatic follow-up on completion.")
+                print("Each action executes after the previous one completes.")
+                print("")
+                print("Options:")
+                print("  --watch, -w   Watch events after starting chain")
+                print("")
+                print("Examples:")
+                print("  simctl chain Alexander greet joke joke joke")
+                print("  simctl chain befriend Alexander --watch")
+                print("")
+                if SEQUENCES:
+                    print("Available sequences:")
+                    for name, steps in SEQUENCES.items():
+                        steps_str = " -> ".join(steps)
+                        print(f"  {name:<15} {steps_str}")
+                sys.exit(1)
+
+            # Parse args: either "chain <sequence> <target>" or "chain <target> <actions...>"
+            args = [a for a in sys.argv[2:] if a not in ("--watch", "-w")]
+
+            # Check if first arg is a sequence name
+            if args[0] in SEQUENCES:
+                sequence_name = args[0]
+                sequence = SEQUENCES[sequence_name]
+                if len(args) < 2:
+                    print(f"Usage: simctl chain {sequence_name} <target>")
+                    sys.exit(1)
+                target_name = args[1]
+                print(f"Sequence: {sequence_name} ({' -> '.join(sequence)})")
+            else:
+                # First arg is target, rest are actions
+                target_name = args[0]
+                if len(args) < 2:
+                    print("Usage: simctl chain <target> <action> [action ...]")
+                    sys.exit(1)
+                sequence = args[1:]
+
+            # Resolve target
+            target = find_target(target_name)
+            if target is None:
+                print(f"Target '{target_name}' not found")
+                sys.exit(1)
+            if isinstance(target, list):
+                print(f"Multiple sims match '{target_name}':")
+                for sim in target:
+                    print(f"  {sim['first_name']} {sim['last_name']}")
+                sys.exit(1)
+            target_id, target_type = target
+            print(f"Target: {target_name} ({target_type})")
+
+            # Expand shortcuts in sequence
+            expanded = []
+            for item in sequence:
+                if item in SHORTCUTS:
+                    expanded.append(SHORTCUTS[item])
+                else:
+                    expanded.append(item)
+
+            print(f"Sequence: {' -> '.join(sequence)}")
+
+            # Check for --watch flag
+            watch_mode = "--watch" in sys.argv or "-w" in sys.argv
+
+            # Send chain request and optionally watch
+            if watch_mode:
+                # Keep connection open for chain + watch
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.connect(("localhost", 8888))
+                    # Send chain
+                    request = {"action": "chain", "sequence": expanded, "target_id": target_id}
+                    s.send(json.dumps(request).encode() + b"\n")
+
+                    # Read chain response
+                    buf = b""
+                    while b"\n" not in buf:
+                        buf += s.recv(4096)
+                    line, buf = buf.split(b"\n", 1)
+                    result = json.loads(line.decode())
+
+                    if result.get("success"):
+                        pushed = result.get('pushed', [])
+                        print(f"Queued {len(pushed)} interactions:", flush=True)
+                        for p in pushed:
+                            print(f"  - {p}", flush=True)
+                        print("\nWatching events (Ctrl+C to stop)...\n", flush=True)
+
+                        # Now switch to watch mode on same connection
+                        s.send(b'{"action": "watch"}\n')
+
+                        # Stream events
+                        try:
+                            while True:
+                                data = s.recv(4096)
+                                if not data:
+                                    break
+                                buf += data
+                                while b"\n" in buf:
+                                    line, buf = buf.split(b"\n", 1)
+                                    if line.strip():
+                                        event = json.loads(line.decode())
+                                        ts = datetime.fromtimestamp(event.get("time", 0)).strftime("%H:%M:%S")
+                                        etype = event.get("type", "Unknown")
+                                        data = event.get("data", {})
+                                        sim = data.get("sim", "")
+                                        extra = " | ".join(f"{v}" for k, v in data.items() if k != "sim" and v)
+                                        print(f"[{ts}] {etype}: {sim} | {extra}", flush=True)
+                        except KeyboardInterrupt:
+                            print("\nStopped watching")
+                    else:
+                        print(f"Error: {result.get('error', 'Unknown error')}")
+            else:
+                result = send_cmd("chain", sequence=expanded, target_id=target_id)
+                if result.get("success"):
+                    pushed = result.get('pushed', [])
+                    print(f"Queued {len(pushed)} interactions:")
+                    for p in pushed:
+                        print(f"  - {p}")
+                else:
+                    print(f"Error: {result.get('error', 'Unknown error')}")
 
         elif cmd == "dialog":
             if len(sys.argv) > 2:
@@ -917,6 +1091,18 @@ def main():
                 s.send(json.dumps(request).encode() + b"\n")
                 data = s.recv(8192)
                 print_json(json.loads(data.decode()))
+
+        elif cmd == "reload":
+            module = sys.argv[2] if len(sys.argv) > 2 else None
+            if module:
+                result = send_cmd("reload", module=module)
+            else:
+                result = send_cmd("reload")
+            if result.get("success"):
+                print(f"Reload scheduled: {', '.join(result.get('scheduled', []))}")
+                print("Check game console for reload results")
+            else:
+                print(f"Error: {result.get('error', 'Unknown error')}")
 
         else:
             print(f"Unknown command: {cmd}")
