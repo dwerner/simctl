@@ -695,6 +695,25 @@ def _extract_dialog_info(dialog_id, dialog) -> Dict[str, Any]:
                 option['tag'] = str(row.tag) if row.tag else None
             if hasattr(row, 'option_id'):
                 option['option_id'] = row.option_id
+            # For sim pickers, get sim_id and look up name
+            if hasattr(row, 'sim_id') and row.sim_id:
+                option['sim_id'] = row.sim_id
+                # Look up sim name from sim_id
+                try:
+                    import services
+                    sim_info = services.sim_info_manager().get(row.sim_id)
+                    if sim_info:
+                        option['name'] = f"{sim_info.first_name} {sim_info.last_name}"
+                except Exception:
+                    pass
+            if hasattr(row, 'sim_info') and row.sim_info:
+                option['name'] = f"{row.sim_info.first_name} {row.sim_info.last_name}"
+                option['sim_id'] = row.sim_info.sim_id
+            # Check tag for sim info (common pattern)
+            if hasattr(row, 'tag') and row.tag:
+                if hasattr(row.tag, 'first_name'):
+                    option['name'] = f"{row.tag.first_name} {row.tag.last_name}"
+                    option['sim_id'] = row.tag.sim_id
             options.append(option)
 
     dialog_info['options'] = options
@@ -795,11 +814,77 @@ def handle_dialog_select(request: Dict[str, Any]) -> Dict[str, Any]:
     selected_row = picker_rows[option_index]
     tag = getattr(selected_row, 'tag', None)
 
-    # Try to simulate selection
+    # Try to simulate selection and close
     try:
-        # Method 1: Use dialog_respond if available
+        from ui.ui_dialog import ButtonType
+
+        # For sim pickers: mark row selected
+        if hasattr(selected_row, 'is_selected'):
+            selected_row.is_selected = True
+            console_log(f"Marked row {option_index} as selected")
+
+        # Get the tag (usually sim_id or sim_info)
+        tag = getattr(selected_row, 'tag', None)
+        console_log(f"Row tag: {tag}")
+
+        # For picker dialogs: set result, call respond, and distribute close
+        if hasattr(dialog, 'respond') and hasattr(dialog, 'picked_results'):
+            console_log(f"Setting picked_results and responding")
+            dialog.picked_results = [selected_row]
+            dialog.response = 0  # OK
+
+            # Try to distribute a close message to UI
+            try:
+                from distributor.ops import GenericProtocolBufferOp
+                from distributor.system import Distributor
+                from protocolbuffers import Dialog_pb2
+                from protocolbuffers.DistributorOps_pb2 import Operation
+
+                distributor = Distributor.instance()
+                if distributor:
+                    msg = Dialog_pb2.UiDialogCloseRequest()
+                    msg.dialog_id = dialog_id
+                    op = GenericProtocolBufferOp(Operation.UI_DIALOG_CLOSE, msg)
+                    distributor.add_op_with_no_owner(op)
+                    console_log(f"Distributed close for dialog {dialog_id}")
+            except Exception as e:
+                console_log(f"Close distribute failed: {e}")
+
+            # Call respond which triggers callback
+            dialog.respond(0)
+
+            # Remove from tracking
+            if dialog_id in active_dialogs:
+                del active_dialogs[dialog_id]
+
+            return {
+                'success': True,
+                'method': 'respond_with_close',
+                'dialog_id': dialog_id,
+                'index': option_index,
+            }
+
+        # Try direct response with picked_results set
+        if hasattr(dialog, 'picked_results'):
+            dialog.picked_results = [selected_row]
+            console_log(f"Set picked_results")
+
+        # Try respond with ButtonType.DIALOG_RESPONSE_OK
+        if hasattr(dialog, 'respond'):
+            try:
+                dialog.respond(ButtonType.DIALOG_RESPONSE_OK)
+                console_log(f"dialog.respond(DIALOG_RESPONSE_OK)")
+                return {
+                    'success': True,
+                    'method': 'respond_ok',
+                    'dialog_id': dialog_id,
+                    'index': option_index,
+                }
+            except Exception as e:
+                console_log(f"respond failed: {e}")
+
+        # Fallback: use dialog_respond service
         if hasattr(ui_dialog_service, 'dialog_respond'):
-            # For picker dialogs, responding with the option_id or index
             option_id = getattr(selected_row, 'option_id', option_index)
             ui_dialog_service.dialog_respond(dialog_id, option_id)
             console_log(f"dialog_respond: {dialog_id}, {option_id}")
@@ -809,28 +894,6 @@ def handle_dialog_select(request: Dict[str, Any]) -> Dict[str, Any]:
                 'dialog_id': dialog_id,
                 'index': option_index,
                 'option_id': option_id,
-            }
-
-        # Method 2: Call respond directly on dialog
-        if hasattr(dialog, 'respond'):
-            option_id = getattr(selected_row, 'option_id', option_index)
-            dialog.respond(option_id)
-            console_log(f"dialog.respond: {option_id}")
-            return {
-                'success': True,
-                'method': 'dialog.respond',
-                'dialog_id': dialog_id,
-                'index': option_index,
-            }
-
-        # Method 3: Try on_choice_selected if it exists (for picker interactions)
-        if hasattr(dialog, '_on_picker_selected'):
-            dialog._on_picker_selected(dialog)
-            return {
-                'success': True,
-                'method': '_on_picker_selected',
-                'dialog_id': dialog_id,
-                'index': option_index,
             }
 
         return {'error': 'No method available to respond to dialog'}
@@ -1026,7 +1089,7 @@ def handle_list_lots(request: Dict[str, Any]) -> Dict[str, Any]:
 def handle_travel(request: Dict[str, Any]) -> Dict[str, Any]:
     """Travel to a specific lot/zone."""
     import services
-    import sims4.commands
+    from world.travel_service import travel_sims_to_zone
 
     zone_id = request.get('zone_id')
     if not zone_id:
@@ -1042,21 +1105,17 @@ def handle_travel(request: Dict[str, Any]) -> Dict[str, Any]:
     if sim_info is None:
         return {'error': 'No active sim'}
 
-    # Get zone info for world_id
+    # Get zone info for lot name
     persistence = services.get_persistence_service()
     zone_proto = persistence.get_zone_proto_buff(zone_id)
     if zone_proto is None:
         return {'error': f'Zone {zone_id} not found'}
 
-    world_id = zone_proto.world_id if hasattr(zone_proto, 'world_id') else 0
     lot_name = zone_proto.name or f"Lot {zone_id}"
 
-    # Use the travel command (opt_sim is optional, just pass lot_id and world_id)
-    cmd = f"sims.travel_to_specific_location {zone_id} {world_id}"
-    console_log(f"Executing: {cmd}")
-
+    # Use travel_service to trigger zone travel
     try:
-        sims4.commands.execute(cmd, client.id)
+        travel_sims_to_zone((sim_info.sim_id,), zone_id)
         return {
             'success': True,
             'zone_id': zone_id,
@@ -1138,8 +1197,8 @@ def handle_chain(request: Dict[str, Any]) -> Dict[str, Any]:
     """
     Chain a sequence of interactions with automatic follow-up.
 
-    Each action executes when the previous one completes.
-    Uses callbacks to push next action immediately (no round-trip latency).
+    For social interactions: pushes super first, then registers callback
+    to push mixers when the super starts (mixers need active social context).
 
     Request:
         sequence: List of interaction names/IDs
@@ -1175,25 +1234,57 @@ def handle_chain(request: Dict[str, Any]) -> Dict[str, Any]:
     if not resolved:
         return {'error': 'No valid interactions in sequence'}
 
-    # Push ALL interactions at once - game queues them
-    # This keeps them in the same social context
-    pushed = []
-    for i, item in enumerate(resolved):
-        console_log(f"chain: pushing interaction {i+1}/{len(resolved)}: {item['name']}")
-        push_result = handle_push_interaction({
-            'interaction_id': item['id'],
-            'target_id': target_id
-        })
-        console_log(f"chain: push_result = {push_result}")
-        if push_result.get('success'):
-            pushed.append(item['name'])
-        else:
-            console_log(f"chain: push failed for {item['name']}: {push_result.get('error')}")
-            # Don't fail the whole chain, just log it
-            break
+    # Push first interaction immediately
+    first = resolved[0]
+    console_log(f"chain: pushing first interaction: {first['name']}")
+    push_result = handle_push_interaction({
+        'interaction_id': first['id'],
+        'target_id': target_id
+    })
 
-    if not pushed:
-        return {'error': 'Failed to push any interactions'}
+    if not push_result.get('success'):
+        return {'error': f"Failed to push {first['name']}: {push_result.get('error')}"}
+
+    pushed = [first['name']]
+
+    # Chain remaining interactions: each triggers on COMPLETE of the previous
+    # This ensures has_met is set before social mixers that require it
+    if len(resolved) > 1:
+        remaining = resolved[1:]
+
+        # First remaining triggers on START of super (to get social context)
+        # But subsequent ones trigger on COMPLETE of previous (for has_met etc)
+        first_remaining = remaining[0]
+        console_log(f"chain: {first_remaining['name']} on start of {first['name']}")
+        register_callback(
+            event_type='InteractionStart',
+            action={
+                'type': 'push',
+                'interaction_id': first_remaining['id'],
+                'interaction_name': first_remaining['name'],
+                'target_id': target_id
+            },
+            filter_data={'interaction': f"*{first['name']}*"},
+            socket=socket
+        )
+        pushed.append(f"{first_remaining['name']} (on start)")
+
+        # Remaining interactions chain on COMPLETE of previous
+        for i, item in enumerate(remaining[1:], start=1):
+            prev = remaining[i - 1]
+            console_log(f"chain: {item['name']} on complete of {prev['name']}")
+            register_callback(
+                event_type='InteractionComplete',
+                action={
+                    'type': 'push',
+                    'interaction_id': item['id'],
+                    'interaction_name': item['name'],
+                    'target_id': target_id
+                },
+                filter_data={'interaction': f"*{prev['name']}*"},
+                socket=socket
+            )
+            pushed.append(f"{item['name']} (on complete)")
 
     return {
         'success': True,
@@ -1201,6 +1292,127 @@ def handle_chain(request: Dict[str, Any]) -> Dict[str, Any]:
         'total': len(resolved),
         'queued': len(pushed)
     }
+
+
+def handle_get_whims(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Get current whims for a sim."""
+    import services
+
+    sim_id = request.get('sim_id')
+
+    client = services.client_manager().get_first_client()
+    if client is None:
+        return {'error': 'No client found'}
+
+    if sim_id:
+        sim_info_manager = services.sim_info_manager()
+        sim_info = sim_info_manager.get(sim_id)
+    else:
+        sim_info = client.active_sim_info
+
+    if sim_info is None:
+        return {'error': 'Sim not found'}
+
+    whim_tracker = sim_info.whim_tracker
+    if whim_tracker is None:
+        return {'error': 'No whim tracker (NPC sims do not have whims)'}
+
+    whims = []
+    for slot in whim_tracker.slots_gen():
+        if slot.is_empty():
+            continue
+
+        whim = slot.whim
+        goal = slot.goal_instance
+
+        whim_data = {
+            'whim_id': whim.guid64 if hasattr(whim, 'guid64') else None,
+            'whim_name': whim.__name__,
+            'goal_id': goal.guid64 if hasattr(goal, 'guid64') else None,
+            'score': whim_tracker.get_score_for_whim(goal.score) if goal else 0,
+            'locked': slot.is_locked(),
+        }
+
+        # Get display name - try tuning_blueprint name first (most specific)
+        # (LocalizedString.hash requires C++ string table lookup we don't have)
+        try:
+            display = None
+            # tuning_blueprint has the specific tuning name like "whim_MakeAFriend_Actor"
+            if hasattr(goal, 'tuning_blueprint') and goal.tuning_blueprint:
+                display = goal.tuning_blueprint.__name__
+            # Fallback to goal class
+            if not display:
+                display = goal.__class__.__name__
+            # Strip common prefixes for cleaner display
+            for prefix in ('SituationGoal', 'Goal', 'whim_', 'Whim_'):
+                if display.startswith(prefix):
+                    display = display[len(prefix):]
+            whim_data['display_name'] = display or whim.__name__
+        except Exception:
+            whim_data['display_name'] = whim.__name__
+
+        # Get whim type (LONG_TERM, SHORT_TERM, REACTIONARY, CONFRONTATION)
+        if hasattr(whim, 'type'):
+            whim_data['type'] = whim.type.name if hasattr(whim.type, 'name') else str(whim.type)
+
+        # Get progress if multi-iteration goal
+        if goal and hasattr(goal, 'max_iterations') and goal.max_iterations > 1:
+            whim_data['progress'] = goal.completed_iterations
+            whim_data['max_progress'] = goal.max_iterations
+
+        # Get target sim if any
+        try:
+            target_sim_info = goal.get_required_target_sim_info()
+            if target_sim_info:
+                whim_data['target_sim'] = f'{target_sim_info.first_name} {target_sim_info.last_name}'
+                whim_data['target_sim_id'] = target_sim_info.sim_id
+        except Exception:
+            pass
+
+        # Note: fluff_description is also a LocalizedString, skip it
+        # (would need C++ string table lookup)
+
+        whims.append(whim_data)
+
+    return {
+        'sim_id': sim_info.sim_id,
+        'sim_name': f'{sim_info.first_name} {sim_info.last_name}',
+        'whims': whims,
+        'count': len(whims)
+    }
+
+
+def handle_debug_events(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Debug event system state."""
+    import services
+    from simctl import simctl_server
+
+    result = {
+        'handler_exists': hasattr(simctl_server, '_event_handler'),
+        'handler_is_none': getattr(simctl_server, '_event_handler', None) is None,
+    }
+
+    if hasattr(simctl_server, '_event_handler') and simctl_server._event_handler is not None:
+        handler = simctl_server._event_handler
+        result['handler_id'] = id(handler)
+        result['handler_class'] = handler.__class__.__name__
+
+        # Check if registered with event manager
+        try:
+            from event_testing.test_events import TestEvent
+            em = services.get_event_manager()
+            if em:
+                result['em_exists'] = True
+                # Check if our handler is in the callback map for InteractionStart
+                key = (TestEvent.InteractionStart, None)
+                if hasattr(em, '_test_event_callback_map'):
+                    handlers_for_event = em._test_event_callback_map.get(key, set())
+                    result['handlers_registered'] = len(handlers_for_event)
+                    result['our_handler_registered'] = handler in handlers_for_event
+        except Exception as e:
+            result['em_error'] = str(e)
+
+    return result
 
 
 def handle_reload(request: Dict[str, Any]) -> Dict[str, Any]:
@@ -1222,6 +1434,49 @@ def handle_reload(request: Dict[str, Any]) -> Dict[str, Any]:
     else:
         schedule_reload()  # All modules
         return {'success': True, 'scheduled': ['reloadtest', 'events', 'handlers']}
+
+
+def handle_debug_dialog(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Debug: dump picker row attributes."""
+    import services
+
+    ui_dialog_service = services.ui_dialog_service()
+    if not ui_dialog_service:
+        return {'error': 'No UI dialog service'}
+
+    active_dialogs = getattr(ui_dialog_service, '_active_dialogs', {})
+    if not active_dialogs:
+        return {'error': 'No active dialogs'}
+
+    result = []
+    for dialog_id, dialog in active_dialogs.items():
+        dialog_info = {
+            'id': dialog_id,
+            'type': dialog.__class__.__name__,
+            'attrs': [a for a in dir(dialog) if not a.startswith('_')],
+        }
+
+        rows = getattr(dialog, 'picker_rows', None) or getattr(dialog, '_picker_rows', None)
+        if rows:
+            row_infos = []
+            for idx, row in enumerate(rows):
+                row_info = {
+                    'index': idx,
+                    'type': row.__class__.__name__,
+                    'attrs': [a for a in dir(row) if not a.startswith('_')],
+                }
+                # Dump key attributes
+                for attr in ['name', 'tag', 'sim_id', 'sim_info', 'option_id', 'row_description']:
+                    if hasattr(row, attr):
+                        val = getattr(row, attr)
+                        if val is not None:
+                            row_info[attr] = repr(val)[:100]
+                row_infos.append(row_info)
+            dialog_info['rows'] = row_infos
+
+        result.append(dialog_info)
+
+    return {'dialogs': result}
 
 
 # Handler registry
@@ -1251,5 +1506,8 @@ HANDLERS = {
     'list_lots': handle_list_lots,
     'travel': handle_travel,
     'chain': handle_chain,
+    'get_whims': handle_get_whims,
     'reload': handle_reload,
+    'debug_events': handle_debug_events,
+    'debug_dialog': handle_debug_dialog,
 }

@@ -40,6 +40,8 @@ Usage:
     simctl careers                  - List available careers
     simctl career <id>              - Join a career by ID
 
+    simctl whims                    - Show active sim's whims (wants)
+
     simctl reload                   - Hot reload all simctl modules
     simctl reload <module>          - Reload specific module (events, handlers, etc.)
 
@@ -58,6 +60,7 @@ import json
 import os
 import socket
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -242,52 +245,113 @@ def print_search(data: dict) -> None:
         print(f"  {item['id']:>10}  {item['name']}")
 
 
-def watch_events() -> None:
-    """Stream events from the server."""
+def _write_trace_file(filepath: str, events: list) -> None:
+    """Write trace events to a JSON file."""
+    with open(filepath, 'w') as f:
+        json.dump(events, f, indent=2)
+
+
+def watch_events(trace_count: int = 0, trace_timeout: float = 5.0, until_callback: bool = False, output_file: str = None) -> list:
+    """Stream events from the server.
+
+    If trace_count > 0, collect that many events and return them.
+    If trace_count == 0 and not until_callback, stream indefinitely (print to stdout).
+    If until_callback, collect events until a callback_result is received.
+    If output_file is set, write raw JSON events to file.
+    """
+    events = []
+    raw_events = []  # For file output
+    start_time = time.time()
+    trace_mode = trace_count > 0 or until_callback or output_file
+
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.connect(("localhost", 8888))
         s.send(b'{"action": "watch"}\n')
 
+        if trace_mode:
+            s.settimeout(trace_timeout)
+
         buf = b""
-        while True:
-            chunk = s.recv(4096)
-            if not chunk:
-                break
-            buf += chunk
+        try:
+            while True:
+                # Check timeout for trace mode
+                if trace_mode and (time.time() - start_time) > trace_timeout:
+                    break
 
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
-                if line.strip():
-                    event = json.loads(line.decode())
+                try:
+                    chunk = s.recv(4096)
+                except socket.timeout:
+                    break
 
-                    # Format timestamp
-                    ts = event.get("time", 0)
-                    time_str = datetime.fromtimestamp(ts).strftime("%H:%M:%S") if ts else "??:??:??"
+                if not chunk:
+                    break
+                buf += chunk
 
-                    # Format event
-                    event_type = event.get("type", "Unknown")
-                    data = event.get("data", {})
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    if line.strip():
+                        event = json.loads(line.decode())
+                        event_type = event.get("type", "Unknown")
 
-                    # Build data string from all fields
-                    parts = []
-                    if data.get("sim"):
-                        parts.append(data["sim"])
-                    if data.get("interaction"):
-                        parts.append(data["interaction"])
-                    if data.get("target"):
-                        parts.append(f"-> {data['target']}")
-                    if data.get("skill"):
-                        skill_str = data["skill"]
-                        if data.get("level"):
-                            skill_str += f" lvl {data['level']}"
-                        parts.append(skill_str)
-                    if data.get("mood"):
-                        parts.append(f"mood:{data['mood']}")
-                    if data.get("buff"):
-                        parts.append(f"buff:{data['buff']}")
+                        # Store raw event for file output
+                        if output_file and event_type != "Unknown":
+                            raw_events.append(event)
 
-                    data_str = " | ".join(parts) if parts else str(data)
-                    print(f"[{time_str}] {event_type}: {data_str}")
+                        # Check for callback result
+                        if until_callback and event_type == "callback_result":
+                            # Format and add callback result
+                            success = event.get("success", False)
+                            action = event.get("action", {})
+                            result = event.get("result", {})
+                            formatted = f"[CALLBACK] success={success} action={action.get('type')} interaction={action.get('interaction', result.get('interaction', '?'))}"
+                            events.append(formatted)
+                            if output_file:
+                                _write_trace_file(output_file, raw_events)
+                            return events
+
+                        # Format timestamp
+                        ts = event.get("time", 0)
+                        time_str = datetime.fromtimestamp(ts).strftime("%H:%M:%S") if ts else "??:??:??"
+
+                        # Format event
+                        data = event.get("data", {})
+
+                        # Build data string from all fields
+                        parts = []
+                        if data.get("sim"):
+                            parts.append(data["sim"])
+                        if data.get("interaction"):
+                            parts.append(data["interaction"])
+                        if data.get("target"):
+                            parts.append(f"-> {data['target']}")
+                        if data.get("skill"):
+                            skill_str = data["skill"]
+                            if data.get("level"):
+                                skill_str += f" lvl {data['level']}"
+                            parts.append(skill_str)
+                        if data.get("mood"):
+                            parts.append(f"mood:{data['mood']}")
+                        if data.get("buff"):
+                            parts.append(f"buff:{data['buff']}")
+
+                        data_str = " | ".join(parts) if parts else str(data)
+                        formatted = f"[{time_str}] {event_type}: {data_str}"
+
+                        if trace_mode:
+                            events.append(formatted)
+                            if trace_count > 0 and len(events) >= trace_count:
+                                if output_file:
+                                    _write_trace_file(output_file, raw_events)
+                                return events
+                        else:
+                            print(formatted)
+        except KeyboardInterrupt:
+            pass
+
+    if output_file and raw_events:
+        _write_trace_file(output_file, raw_events)
+
+    return events
 
 
 def find_object(query: str) -> dict | None:
@@ -741,11 +805,61 @@ def main():
                 print(f"Error: {result.get('error')}")
 
         elif cmd == "watch":
-            print("Watching for events... (Ctrl+C to stop)\n")
-            try:
-                watch_events()
-            except KeyboardInterrupt:
-                print("\nStopped watching.")
+            # Check for trace/callback/output modes
+            trace_mode = "--trace" in sys.argv or "-t" in sys.argv
+            callback_mode = "--until-callback" in sys.argv or "-c" in sys.argv
+
+            # Parse options
+            trace_count = 20 if trace_mode else 0
+            trace_timeout = 5.0
+            output_file = None
+
+            for i, arg in enumerate(sys.argv):
+                if arg in ("--trace", "-t") and i + 1 < len(sys.argv):
+                    try:
+                        trace_count = int(sys.argv[i + 1])
+                    except ValueError:
+                        pass
+                if arg == "--timeout" and i + 1 < len(sys.argv):
+                    try:
+                        trace_timeout = float(sys.argv[i + 1])
+                    except ValueError:
+                        pass
+                if arg in ("--output", "-o") and i + 1 < len(sys.argv):
+                    output_file = sys.argv[i + 1]
+
+            if trace_mode or callback_mode or output_file:
+                if callback_mode:
+                    print(f"Watching until callback result (timeout {trace_timeout}s)...", end="")
+                elif trace_mode:
+                    print(f"Tracing up to {trace_count} events for {trace_timeout}s...", end="")
+                else:
+                    print(f"Recording events to {output_file} (timeout {trace_timeout}s)...", end="")
+
+                if output_file:
+                    print(f" -> {output_file}")
+                else:
+                    print()
+                print()
+
+                events = watch_events(
+                    trace_count=trace_count,
+                    trace_timeout=trace_timeout,
+                    until_callback=callback_mode,
+                    output_file=output_file
+                )
+                print(f"Captured {len(events)} events:\n")
+                for e in events:
+                    print(e)
+
+                if output_file:
+                    print(f"\nSaved to {output_file}")
+            else:
+                print("Watching for events... (Ctrl+C to stop)\n")
+                try:
+                    watch_events()
+                except KeyboardInterrupt:
+                    print("\nStopped watching.")
 
         elif cmd == "shortcuts":
             if not SHORTCUTS:
@@ -988,14 +1102,24 @@ def main():
 
         elif cmd == "travel":
             if len(sys.argv) < 3:
-                print("Usage: simctl travel <zone_id or name>")
+                print("Usage: simctl travel <zone_id or name> [--watch]")
                 print("Use 'simctl lots' to see available lots")
+                print("Use --watch or -w to watch events during travel")
                 sys.exit(1)
-            travel_arg = sys.argv[2]
+
+            # Check for --watch flag
+            watch_mode = "--watch" in sys.argv or "-w" in sys.argv
+            args = [a for a in sys.argv[2:] if a not in ("--watch", "-w")]
+            travel_arg = args[0] if args else None
+
+            if not travel_arg:
+                print("Usage: simctl travel <zone_id or name> [--watch]")
+                sys.exit(1)
 
             # If numeric, use directly
             if travel_arg.isdigit():
                 zone_id = int(travel_arg)
+                lot_name = f"Zone {zone_id}"
             else:
                 # Search by name
                 result = send_cmd("list_lots")
@@ -1020,13 +1144,60 @@ def main():
                     sys.exit(1)
 
                 zone_id = matches[0]["zone_id"]
-                print(f"Traveling to: {matches[0]['name']}")
+                lot_name = matches[0]["name"]
+                print(f"Traveling to: {lot_name}")
 
-            result = send_cmd("travel", zone_id=zone_id)
-            if result.get("success"):
-                print(f"Traveling to {result.get('lot_name')}...")
+            if watch_mode:
+                # Keep connection open for travel + watch
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.connect(("localhost", 8888))
+
+                    # Send travel command
+                    request = {"action": "travel", "zone_id": zone_id}
+                    s.send(json.dumps(request).encode() + b"\n")
+
+                    # Read travel response
+                    buf = b""
+                    while b"\n" not in buf:
+                        buf += s.recv(4096)
+                    line, buf = buf.split(b"\n", 1)
+                    result = json.loads(line.decode())
+
+                    if result.get("success"):
+                        print(f"Travel initiated to {result.get('lot_name', lot_name)}")
+                        print("\nWatching events (Ctrl+C to stop)...\n", flush=True)
+
+                        # Switch to watch mode
+                        s.send(b'{"action": "watch"}\n')
+
+                        # Stream events
+                        try:
+                            while True:
+                                data = s.recv(4096)
+                                if not data:
+                                    print("\nConnection closed (zone change?)")
+                                    break
+                                buf += data
+                                while b"\n" in buf:
+                                    line, buf = buf.split(b"\n", 1)
+                                    if line.strip():
+                                        event = json.loads(line.decode())
+                                        ts = datetime.fromtimestamp(event.get("time", 0)).strftime("%H:%M:%S")
+                                        etype = event.get("type", "Unknown")
+                                        edata = event.get("data", {})
+                                        sim = edata.get("sim", "")
+                                        extra = " | ".join(f"{v}" for k, v in edata.items() if k != "sim" and v)
+                                        print(f"[{ts}] {etype}: {sim} | {extra}", flush=True)
+                        except KeyboardInterrupt:
+                            print("\nStopped watching")
+                    else:
+                        print(f"Error: {result.get('error', 'Unknown error')}")
             else:
-                print(f"Error: {result.get('error', 'Unknown error')}")
+                result = send_cmd("travel", zone_id=zone_id)
+                if result.get("success"):
+                    print(f"Traveling to {result.get('lot_name')}...")
+                else:
+                    print(f"Error: {result.get('error', 'Unknown error')}")
 
         elif cmd == "careers":
             result = send_cmd("list_careers")
@@ -1091,6 +1262,40 @@ def main():
                 s.send(json.dumps(request).encode() + b"\n")
                 data = s.recv(8192)
                 print_json(json.loads(data.decode()))
+
+        elif cmd == "whims":
+            sim_id = int(sys.argv[2]) if len(sys.argv) > 2 else None
+            result = send_cmd("get_whims", sim_id=sim_id) if sim_id else send_cmd("get_whims")
+            if "error" in result:
+                print(f"Error: {result['error']}")
+            else:
+                print(f"Whims for {result['sim_name']}:\n")
+                whims = result.get("whims", [])
+                if not whims:
+                    print("  (no active whims)")
+                else:
+                    for w in whims:
+                        locked = " 🔒" if w.get("locked") else ""
+                        score = w.get("score", 0)
+                        display = w.get("display_name", w.get("whim_name", "?"))
+                        whim_type = w.get("type", "")
+                        type_str = f" [{whim_type}]" if whim_type else ""
+
+                        # Progress for multi-iteration goals
+                        progress_str = ""
+                        if w.get("max_progress"):
+                            progress_str = f" ({w['progress']}/{w['max_progress']})"
+
+                        # Target sim if any
+                        target_str = ""
+                        if w.get("target_sim"):
+                            target_str = f" -> {w['target_sim']}"
+
+                        print(f"  {score:>4} pts  {display}{progress_str}{target_str}{type_str}{locked}")
+
+                        # Show fluff description if available
+                        if w.get("fluff"):
+                            print(f"           \"{w['fluff']}\"")
 
         elif cmd == "reload":
             module = sys.argv[2] if len(sys.argv) > 2 else None

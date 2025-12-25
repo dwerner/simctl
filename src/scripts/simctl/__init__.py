@@ -20,11 +20,8 @@ def _on_zone_load(zone):
         _init_events()
         return
 
-    if _started:
-        return
-    _started = True
-
-    log("Zone loaded - auto-starting server")
+    # Server not running - start/restart it
+    log("Zone loaded - starting server")
 
     # Register handlers
     for action, handler in _get_handlers().items():

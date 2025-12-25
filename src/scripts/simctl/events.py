@@ -9,12 +9,27 @@ import json
 import time
 from typing import Any, Callable, Dict, List, Optional, Set
 
-# Watching client sockets
-_watchers: Set = set()
+def console_log(msg: str) -> None:
+    """Log to simctl log file."""
+    from simctl import simctl_server
+    if hasattr(simctl_server, 'log'):
+        simctl_server.log(msg)
+    elif hasattr(simctl_server, 'console_log'):
+        simctl_server.console_log(msg)
 
-# Callback registry: callbacks that execute when events fire
-# Each callback: {event_type, action, remaining, filter, socket}
-_callbacks: List[Dict] = []
+# Watching client sockets - stored in simctl_server to survive reloads
+def _get_watchers() -> Set:
+    from simctl import simctl_server
+    if not hasattr(simctl_server, '_event_watchers'):
+        simctl_server._event_watchers = set()
+    return simctl_server._event_watchers
+
+# Callback registry - also stored in simctl_server
+def _get_callbacks() -> List[Dict]:
+    from simctl import simctl_server
+    if not hasattr(simctl_server, '_event_callbacks'):
+        simctl_server._event_callbacks = []
+    return simctl_server._event_callbacks
 
 
 def register_callback(
@@ -35,8 +50,9 @@ def register_callback(
     Returns:
         Callback ID for tracking
     """
-    cb_id = len(_callbacks)
-    _callbacks.append({
+    callbacks = _get_callbacks()
+    cb_id = len(callbacks)
+    callbacks.append({
         'id': cb_id,
         'event_type': event_type,
         'action': action,
@@ -49,16 +65,17 @@ def register_callback(
 
 def remove_callback(cb_id: int) -> bool:
     """Remove a callback by ID."""
-    for i, cb in enumerate(_callbacks):
+    callbacks = _get_callbacks()
+    for i, cb in enumerate(callbacks):
         if cb['id'] == cb_id:
-            _callbacks.pop(i)
+            callbacks.pop(i)
             return True
     return False
 
 
 def clear_callbacks() -> None:
     """Clear all callbacks."""
-    _callbacks.clear()
+    _get_callbacks().clear()
 
 
 def _match_filter(filter_data: Optional[Dict], event_data: Dict) -> bool:
@@ -90,6 +107,29 @@ def _match_filter(filter_data: Optional[Dict], event_data: Dict) -> bool:
     return True
 
 
+def _broadcast_callback_result(action: Dict, success: bool, result: Dict) -> None:
+    """Broadcast callback result to all watchers."""
+    status = {
+        'type': 'callback_result',
+        'action': action,
+        'success': success,
+        'result': result,
+        'time': time.time()
+    }
+    msg = json.dumps(status).encode() + b'\n'
+
+    watchers = _get_watchers()
+    dead = []
+    for sock in watchers:
+        try:
+            sock.sendall(msg)
+        except Exception:
+            dead.append(sock)
+
+    for sock in dead:
+        remove_watcher(sock)
+
+
 def _execute_callback_action(action: Dict[str, Any], socket: Any = None) -> bool:
     """Execute a callback action. Returns True on success."""
     try:
@@ -104,20 +144,35 @@ def _execute_callback_action(action: Dict[str, Any], socket: Any = None) -> bool
             })
             success = result.get('success', False)
 
-            # Send status to socket if provided
-            if socket:
-                status = {
-                    'type': 'callback_result',
-                    'action': action,
-                    'success': success,
-                    'result': result
-                }
-                try:
-                    socket.sendall(json.dumps(status).encode() + b'\n')
-                except Exception:
-                    pass
+            # Broadcast to all watchers
+            _broadcast_callback_result(action, success, result)
 
             return success
+
+        elif action_type == 'push_all':
+            # Push multiple interactions at once (for chaining mixers)
+            from simctl.handlers import handle_push_interaction
+            interactions = action.get('interactions', [])
+            target_id = action.get('target_id')
+            all_success = True
+
+            for item in interactions:
+                result = handle_push_interaction({
+                    'interaction_id': item.get('id'),
+                    'target_id': target_id
+                })
+                success = result.get('success', False)
+                if not success:
+                    all_success = False
+
+                # Broadcast each result to all watchers
+                _broadcast_callback_result(
+                    {'type': 'push', 'interaction': item.get('name')},
+                    success,
+                    result
+                )
+
+            return all_success
 
         return False
     except Exception:
@@ -126,9 +181,10 @@ def _execute_callback_action(action: Dict[str, Any], socket: Any = None) -> bool
 
 def process_callbacks(event_type: str, event_data: Dict[str, Any]) -> None:
     """Check and execute matching callbacks."""
+    callbacks = _get_callbacks()
     fired = []
 
-    for cb in _callbacks:
+    for cb in callbacks:
         if cb['fired']:
             continue
         if cb['event_type'] != event_type:
@@ -143,22 +199,22 @@ def process_callbacks(event_type: str, event_data: Dict[str, Any]) -> None:
 
     # Remove fired callbacks
     for cb in fired:
-        _callbacks.remove(cb)
+        callbacks.remove(cb)
 
 
 def add_watcher(sock) -> None:
     """Add a socket to the watch list."""
-    _watchers.add(sock)
+    _get_watchers().add(sock)
 
 
 def remove_watcher(sock) -> None:
     """Remove a socket from the watch list."""
-    _watchers.discard(sock)
+    _get_watchers().discard(sock)
 
 
 def get_watchers() -> Set:
     """Get all watching sockets."""
-    return _watchers
+    return _get_watchers()
 
 
 def broadcast_event(event_type: str, data: Dict[str, Any]) -> None:
@@ -170,8 +226,9 @@ def broadcast_event(event_type: str, data: Dict[str, Any]) -> None:
     }
     msg = json.dumps(event).encode() + b'\n'
 
+    watchers = _get_watchers()
     dead = []
-    for sock in _watchers:
+    for sock in watchers:
         try:
             sock.sendall(msg)
         except Exception:
@@ -214,7 +271,11 @@ class SimctlEventHandler:
                 # Interaction events
                 interaction = getattr(resolver, 'interaction', None)
                 if interaction:
-                    data['interaction'] = interaction.__class__.__name__
+                    interaction_name = interaction.__class__.__name__
+                    # Skip noisy UI/picker interactions
+                    if interaction_name in ('SocialPickerSI', 'PickerSuperInteraction'):
+                        return
+                    data['interaction'] = interaction_name
                     # Get target if any
                     if hasattr(interaction, 'target') and interaction.target:
                         target = interaction.target
@@ -234,6 +295,30 @@ class SimctlEventHandler:
                     buff = resolver.get_resolved_arg('buff') if hasattr(resolver, 'get_resolved_arg') else None
                     if buff:
                         data['buff'] = buff.__class__.__name__
+
+                # Whim events - try multiple ways to get whim data
+                if 'Whim' in event_name:
+                    whim = None
+                    # Try get_resolved_arg first
+                    if hasattr(resolver, 'get_resolved_arg'):
+                        whim = resolver.get_resolved_arg('whim_completed')
+                    # Try accessing event_kwargs directly
+                    if whim is None and hasattr(resolver, '_event_kwargs'):
+                        whim = resolver._event_kwargs.get('whim_completed')
+                    if whim:
+                        data['whim'] = whim.__class__.__name__
+                        # Try to get display name from goal
+                        if hasattr(whim, 'goal') and whim.goal:
+                            try:
+                                goal_name = whim.goal.__name__
+                                data['goal'] = goal_name
+                            except Exception:
+                                pass
+                        if hasattr(whim, 'fluff_description') and whim.fluff_description:
+                            try:
+                                data['whim_fluff'] = str(whim.fluff_description())
+                            except Exception:
+                                pass
 
             except Exception:
                 pass
@@ -264,24 +349,51 @@ def init_event_hooks() -> bool:
 
         store = _get_handler_store()
 
-        # Unregister old handler first (prevents duplicates on reload)
-        if store._event_handler is not None:
-            try:
-                em.unregister(store._event_handler)
-            except Exception:
-                pass
-
-        store._event_handler = SimctlEventHandler()
-
-        # Register for interesting events
-        em.register(store._event_handler, [
+        # Event types we care about
+        event_types = [
             TestEvent.SkillLevelChange,
             TestEvent.InteractionComplete,
             TestEvent.InteractionStart,
             TestEvent.MoodChange,
             TestEvent.BuffBeganEvent,
             TestEvent.RelationshipChanged,
-        ])
+            TestEvent.WhimCompleted,
+        ]
+
+        # Unregister old handler first (prevents duplicates on reload)
+        if store._event_handler is not None:
+            try:
+                old_handler = store._event_handler
+                console_log(f"events: unregistering old handler {id(old_handler)}")
+                em.unregister(old_handler, event_types)
+                console_log("events: unregistered old event handler")
+            except Exception as e:
+                console_log(f"events: failed to unregister old handler: {e}")
+
+        store._event_handler = SimctlEventHandler()
+        console_log(f"events: created new event handler {id(store._event_handler)}")
+
+        # Check if handler is valid
+        has_handle_event = hasattr(store._event_handler, 'handle_event')
+        console_log(f"events: handler has handle_event: {has_handle_event}")
+
+        # Check if event manager is enabled
+        em_enabled = getattr(em, '_enabled', 'unknown')
+        console_log(f"events: event manager enabled: {em_enabled}")
+
+        # Register for interesting events
+        try:
+            em.register(store._event_handler, event_types)
+            console_log("events: registered handler with event manager")
+        except Exception as e:
+            console_log(f"events: register failed: {e}")
+            return False
+
+        # Verify registration
+        key = (event_types[0], None)
+        if hasattr(em, '_test_event_callback_map'):
+            registered = store._event_handler in em._test_event_callback_map.get(key, set())
+            console_log(f"events: verified registration: {registered}")
 
         return True
     except Exception:
@@ -297,12 +409,23 @@ def cleanup_event_hooks() -> None:
 
     try:
         import services
+        from event_testing.test_events import TestEvent
+
+        event_types = [
+            TestEvent.SkillLevelChange,
+            TestEvent.InteractionComplete,
+            TestEvent.InteractionStart,
+            TestEvent.MoodChange,
+            TestEvent.BuffBeganEvent,
+            TestEvent.RelationshipChanged,
+            TestEvent.WhimCompleted,
+        ]
 
         em = services.get_event_manager()
         if em:
-            em.unregister(store._event_handler)
+            em.unregister(store._event_handler, event_types)
     except Exception:
         pass
 
     store._event_handler = None
-    _watchers.clear()
+    _get_watchers().clear()

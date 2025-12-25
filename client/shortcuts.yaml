@@ -9,9 +9,12 @@ interactions:
   wave: nonTouching_Unpaired_Greeting_Wave
   hug: si_touching_Greetings_Hug
 
-  # Introductions (establish has_met relationship bit)
+  # Introductions
+  # Note: The mixer_ versions need an active social context
   introduce: mixer_social_FriendlyIntroduction_greetings
   intro: mixer_social_FriendlyIntroduction_greetings
+  # Cheat: instantly sets has_met without animation
+  cheat_intro: immediate_Introduction_MakeHasMetInSocialGroup
   funnyintro: mixer_social_FunnyIntroduction_greetings
   rudeintro: mixer_social_RudeIntroduction_greetings
   flirtintro: mixer_social_FlirtyIntroduction_greetings_skills
@@ -21,6 +24,7 @@ interactions:
   toilet: toilet-use-sitting
   shower: shower_takeshower_wall_noprivacy_YAE
   sleep: bed_sleep
+  nap: bed_Nap
   eat: fridge_GrabSnackAutonomously
   cook: fridge_CookGroupMeal_Autonomously
   dinner: fridge_Cook_PieMenu_Dinner_1Serving_Ingredients
@@ -34,6 +38,14 @@ interactions:
   invite: phone_Picker_InviteTo_NEW
   invitein: sim_InviteIn
   hangout: bonfire_InviteToHangOut
+
+  # Conversation starters (from trace)
+  convo: sim_Chat
+  askcareer: mixer_social_AskAboutCareer_friendly_STC
+  stargaze: mixer_social_AskToStargaze_targeted_Friendly_alwaysOn
+  rile: mixer_social_RileUp_targeted_mean_alwaysOn
+  fight: mixer_social_Fight_targeted_mean
+  sexydance: firefighter_SexyDance
 
   # Career
   job: phone_JoinCareer
@@ -50,18 +62,21 @@ interactions:
 # Usage: simctl chain <sequence> <target>
 #        simctl chain <target> <action> [action ...]
 sequences:
-  # Social sequences
+  # Social sequences (from traced manual play)
   befriend:
-    - greet
-    - joke
-    - joke
+    - convo
+    - intro
+    - askcareer
     - joke
   meet:
-    - greet
+    - convo
     - intro
-    - joke
+  stargaze:
+    - convo
+    - intro
+    - stargaze
   flirt:
-    - greet
+    - convo
     - flirtintro
     - joke
     - joke

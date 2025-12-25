@@ -95,11 +95,14 @@ def _start_polling():
 
     import alarms
     import clock
-    import services
+    import sys
 
     # Use real-time alarm so server keeps running even when game is paused
     interval = clock.interval_in_real_seconds(0.2)
-    owner = services.current_zone()
+
+    # Use the commands module as owner - it persists across zone changes
+    # (current_zone() gets destroyed on zone unload, killing the alarm)
+    owner = sys.modules[__name__]
 
     _alarm_handle = alarms.add_alarm_real_time(
         owner,

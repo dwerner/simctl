@@ -27,3 +27,6 @@ tuning/
 # Logs
 logs/
 *.log
+
+# Context snapshots
+context-snapshot.yaml
