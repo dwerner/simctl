@@ -29,13 +29,18 @@ interactions:
   cook: fridge_CookGroupMeal_Autonomously
   dinner: fridge_Cook_PieMenu_Dinner_1Serving_Ingredients
 
+  # Cleaning
+  clean: cleanup_Dishes_Aggregate
+  trash: cleanup_Dishes_As_Trash_Aggregate
+
   # Social (sustained - better for social need)
   # Note: mixer_ interactions require has_met relationship bit
   joke: mixer_socials_TellJoke_group_Funny_alwaysOn
   highfive: si_touching_Greeting_HighFive
-  chat: phone_Chat
+  phonechat: phone_Chat
   call: phone_Picker_Chat
   invite: phone_Picker_InviteTo_NEW
+  chat: sim_Chat  # alias for convo
   invitein: sim_InviteIn
   hangout: bonfire_InviteToHangOut
 
@@ -46,9 +51,18 @@ interactions:
   rile: mixer_social_RileUp_targeted_mean_alwaysOn
   fight: mixer_social_Fight_targeted_mean
   sexydance: firefighter_SexyDance
+  dance: generic_Dance
 
   # Career
   job: phone_JoinCareer
+  quitjob: phone_QuitCareer
+
+  # Collecting
+  dig: collection_DigSite_Dig
+  lookfrog: si_Collecting_LookForFrog
+
+  #reading
+  read-book: bookshelf_ReadRandom_Picker
 
   # Services
   repair: phone_HireRepair

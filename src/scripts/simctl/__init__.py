@@ -39,17 +39,18 @@ def _on_zone_load(zone):
 
 
 # Inject into zone.on_loading_screen_animation_finished
-_original_on_loading = None
-
-
 def _inject():
-    global _original_on_loading
     from zone import Zone
 
-    _original_on_loading = Zone.on_loading_screen_animation_finished
+    # Check if already injected (prevents stacking on reload)
+    if hasattr(Zone, '_simctl_original_on_loading'):
+        return
+
+    # Store original on Zone class so it survives module reloads
+    Zone._simctl_original_on_loading = Zone.on_loading_screen_animation_finished
 
     def _hooked_on_loading(self, *args, **kwargs):
-        result = _original_on_loading(self, *args, **kwargs)
+        result = Zone._simctl_original_on_loading(self, *args, **kwargs)
         _on_zone_load(self)
         return result
 

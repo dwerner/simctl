@@ -9,7 +9,11 @@ from typing import Any, Dict, List, Optional
 
 
 def console_log(msg: str) -> None:
-    """Log a message to the game console."""
+    """Log a message to the game console and simctl log."""
+    # Also log to simctl log file
+    from simctl import simctl_server
+    if hasattr(simctl_server, 'log'):
+        simctl_server.log(msg)
     try:
         import services
         import sims4.commands
@@ -374,16 +378,20 @@ def handle_get_interactions(request: Dict[str, Any]) -> Dict[str, Any]:
     else:
         target = sim  # Self interactions
 
-    # Get available interactions (this is simplified - real implementation is complex)
+    # Create interaction context (like the pie menu does)
+    context = client.create_interaction_context(sim)
+
+    # Get available interactions
     interactions = []
     try:
-        for affordance in target.potential_interactions():
+        for aop in target.potential_interactions(context):
+            affordance = aop.affordance
             interactions.append({
                 'id': affordance.guid64 if hasattr(affordance, 'guid64') else None,
                 'name': affordance.__name__,
             })
-    except Exception:
-        pass
+    except Exception as e:
+        return {'error': str(e), 'interactions': []}
 
     return {'interactions': interactions[:50]}  # Limit response size
 
@@ -1386,10 +1394,12 @@ def handle_debug_events(request: Dict[str, Any]) -> Dict[str, Any]:
     """Debug event system state."""
     import services
     from simctl import simctl_server
+    from simctl.events import get_watchers
 
     result = {
         'handler_exists': hasattr(simctl_server, '_event_handler'),
         'handler_is_none': getattr(simctl_server, '_event_handler', None) is None,
+        'watcher_count': len(get_watchers()),
     }
 
     if hasattr(simctl_server, '_event_handler') and simctl_server._event_handler is not None:
@@ -1409,6 +1419,8 @@ def handle_debug_events(request: Dict[str, Any]) -> Dict[str, Any]:
                     handlers_for_event = em._test_event_callback_map.get(key, set())
                     result['handlers_registered'] = len(handlers_for_event)
                     result['our_handler_registered'] = handler in handlers_for_event
+                    # List all handler IDs to see if there are stale ones
+                    result['all_handler_ids'] = [id(h) for h in handlers_for_event]
         except Exception as e:
             result['em_error'] = str(e)
 
@@ -1479,6 +1491,238 @@ def handle_debug_dialog(request: Dict[str, Any]) -> Dict[str, Any]:
     return {'dialogs': result}
 
 
+def handle_get_inventory(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Get the active sim's inventory contents."""
+    import services
+
+    client = services.client_manager().get_first_client()
+    if client is None:
+        return {'error': 'No client available'}
+
+    sim = client.active_sim
+    if sim is None:
+        return {'error': 'No active sim'}
+
+    sim_info = sim.sim_info
+    inventory = sim_info.inventory_component if hasattr(sim_info, 'inventory_component') else None
+    if inventory is None:
+        # Try getting from sim instance
+        inventory = sim.inventory_component if hasattr(sim, 'inventory_component') else None
+
+    if inventory is None:
+        return {'error': 'No inventory component found'}
+
+    items = []
+    for obj in inventory:
+        item_data = {
+            'id': obj.id,
+            'name': obj.__class__.__name__,
+            'definition': obj.definition.name if hasattr(obj, 'definition') and obj.definition else None,
+        }
+        # Get catalog name if available
+        if hasattr(obj, 'catalog_name'):
+            item_data['catalog_name'] = str(obj.catalog_name)
+        # Get value if available
+        if hasattr(obj, 'current_value'):
+            item_data['value'] = obj.current_value
+        elif hasattr(obj, 'catalog_value'):
+            item_data['value'] = obj.catalog_value
+
+        items.append(item_data)
+
+    return {'items': items, 'count': len(items)}
+
+
+def handle_sell_inventory(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Sell an item from inventory by name or id."""
+    import services
+
+    item_query = request.get('item')
+    if not item_query:
+        return {'error': 'No item specified'}
+
+    client = services.client_manager().get_first_client()
+    if client is None:
+        return {'error': 'No client available'}
+
+    sim = client.active_sim
+    if sim is None:
+        return {'error': 'No active sim'}
+
+    sim_info = sim.sim_info
+    inventory = sim_info.inventory_component if hasattr(sim_info, 'inventory_component') else None
+    if inventory is None:
+        inventory = sim.inventory_component if hasattr(sim, 'inventory_component') else None
+
+    if inventory is None:
+        return {'error': 'No inventory component found'}
+
+    # Find the item
+    target_obj = None
+    query_lower = str(item_query).lower()
+
+    for obj in inventory:
+        # Match by id
+        if str(obj.id) == str(item_query):
+            target_obj = obj
+            break
+        # Match by name
+        if query_lower in obj.__class__.__name__.lower():
+            target_obj = obj
+            break
+        # Match by definition name
+        if hasattr(obj, 'definition') and obj.definition:
+            if query_lower in obj.definition.name.lower():
+                target_obj = obj
+                break
+
+    if target_obj is None:
+        return {'error': f'Item not found: {item_query}'}
+
+    # Get value before selling
+    value = 0
+    if hasattr(target_obj, 'current_value'):
+        value = target_obj.current_value
+    elif hasattr(target_obj, 'catalog_value'):
+        value = target_obj.catalog_value
+
+    item_name = target_obj.__class__.__name__
+
+    # Try to sell it
+    try:
+        # Method 1: Use the sell interaction
+        from interactions.utils.death import sell_object
+        sell_object(target_obj, sim_info.household)
+        return {'success': True, 'item': item_name, 'value': value}
+    except Exception:
+        pass
+
+    try:
+        # Method 2: Remove from inventory and add funds
+        inventory.try_remove_object_by_id(target_obj.id)
+        if value > 0:
+            sim_info.household.funds.add(value, 0, sim_info)
+        target_obj.destroy()
+        return {'success': True, 'item': item_name, 'value': value}
+    except Exception as e:
+        return {'error': f'Failed to sell: {e}'}
+
+
+def handle_breed_frogs(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Breed two frogs from inventory."""
+    import services
+
+    frog1_query = request.get('frog1')
+    frog2_query = request.get('frog2')
+
+    if not frog1_query or not frog2_query:
+        return {'error': 'Must specify frog1 and frog2'}
+
+    client = services.client_manager().get_first_client()
+    if client is None:
+        return {'error': 'No client available'}
+
+    sim = client.active_sim
+    if sim is None:
+        return {'error': 'No active sim'}
+
+    sim_info = sim.sim_info
+    inventory = sim_info.inventory_component if hasattr(sim_info, 'inventory_component') else None
+    if inventory is None:
+        inventory = sim.inventory_component if hasattr(sim, 'inventory_component') else None
+
+    if inventory is None:
+        return {'error': 'No inventory component found'}
+
+    # Find both frogs
+    def find_frog(query, exclude_id=None):
+        query_lower = str(query).lower()
+        for obj in inventory:
+            if exclude_id and obj.id == exclude_id:
+                continue
+            # Must be a frog
+            if 'frog' not in obj.__class__.__name__.lower():
+                continue
+            # Match by id
+            if str(obj.id) == str(query):
+                return obj
+            # Match by name
+            if query_lower in obj.__class__.__name__.lower():
+                return obj
+        return None
+
+    frog1 = find_frog(frog1_query)
+    if frog1 is None:
+        return {'error': f'Frog not found: {frog1_query}'}
+
+    frog2 = find_frog(frog2_query, exclude_id=frog1.id)
+    if frog2 is None:
+        return {'error': f'Second frog not found: {frog2_query}'}
+
+    frog1_name = frog1.__class__.__name__
+    frog2_name = frog2.__class__.__name__
+
+    # Try to breed them
+    try:
+        # Check breeding cooldown
+        cooldown_value = None
+        for stat in sim_info.commodity_tracker:
+            if 'FrogBreedingCooldown' in stat.__class__.__name__:
+                cooldown_value = stat.get_value()
+                break
+
+        if cooldown_value and cooldown_value > 0:
+            return {'error': f'Breeding on cooldown ({cooldown_value:.0f}% remaining)'}
+
+        # Look up the breed interaction
+        from sims4.resources import Types
+        import sims4.resources
+
+        breed_id = 39842  # Collection_Breed_Frogs
+        affordance_manager = services.get_instance_manager(Types.INTERACTION)
+        breed_affordance = affordance_manager.get(breed_id)
+
+        if breed_affordance is None:
+            return {'error': 'Could not find breed interaction'}
+
+        # Create context and enqueue
+        from interactions.context import InteractionContext, QueueInsertStrategy
+        from interactions.priority import Priority
+        context = InteractionContext(
+            sim,
+            InteractionContext.SOURCE_PIE_MENU,
+            Priority.High,
+            insert_strategy=QueueInsertStrategy.LAST
+        )
+
+        # The breed interaction takes two frogs as picked items
+        # Try with picked_item_ids which is how picker interactions work
+        console_log(f"Attempting to breed {frog1_name} (id={frog1.id}) with {frog2_name} (id={frog2.id})")
+
+        result = sim.push_super_affordance(
+            breed_affordance,
+            frog1,
+            context,
+            picked_item_ids=[frog2.id]
+        )
+
+        console_log(f"push_super_affordance result: {result}")
+
+        if result:
+            return {
+                'success': True,
+                'frog1': frog1_name,
+                'frog2': frog2_name,
+                'message': 'Breeding queued'
+            }
+        else:
+            return {'error': f'Failed to queue breeding: {result}'}
+
+    except Exception as e:
+        console_log(f"breed_frogs error: {e}")
+        return {'error': f'Failed to breed: {e}'}
+
+
 # Handler registry
 HANDLERS = {
     'ping': handle_ping,
@@ -1510,4 +1754,7 @@ HANDLERS = {
     'reload': handle_reload,
     'debug_events': handle_debug_events,
     'debug_dialog': handle_debug_dialog,
+    'get_inventory': handle_get_inventory,
+    'sell_inventory': handle_sell_inventory,
+    'breed_frogs': handle_breed_frogs,
 }

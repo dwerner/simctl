@@ -136,13 +136,15 @@ def _execute_callback_action(action: Dict[str, Any], socket: Any = None) -> bool
         action_type = action.get('type')
 
         if action_type == 'push':
-            from simctl.handlers import handle_push_interaction
+            from simctl.handlers import handle_push_interaction, console_log
+            console_log(f"callback executing push: {action.get('interaction_name')} target={action.get('target_id')}")
             result = handle_push_interaction({
                 'interaction_id': action.get('interaction_id'),
                 'interaction_name': action.get('interaction_name'),
                 'target_id': action.get('target_id')
             })
             success = result.get('success', False)
+            console_log(f"callback result: success={success} error={result.get('error', 'none')}")
 
             # Broadcast to all watchers
             _broadcast_callback_result(action, success, result)
@@ -217,11 +219,25 @@ def get_watchers() -> Set:
     return _get_watchers()
 
 
+def _get_game_time() -> Optional[str]:
+    """Get current game time as HH:MM string."""
+    try:
+        import services
+        time_service = services.time_service()
+        if time_service:
+            now = time_service.sim_now
+            return f"{now.hour():02d}:{now.minute():02d}"
+    except Exception as e:
+        console_log(f"_get_game_time error: {e}")
+    return None
+
+
 def broadcast_event(event_type: str, data: Dict[str, Any]) -> None:
     """Push an event to all watching clients and process callbacks."""
     event = {
         'type': event_type,
         'time': time.time(),
+        'game_time': _get_game_time(),
         'data': data
     }
     msg = json.dumps(event).encode() + b'\n'
@@ -296,6 +312,27 @@ class SimctlEventHandler:
                     if buff:
                         data['buff'] = buff.__class__.__name__
 
+                # Relationship events
+                if 'Relationship' in event_name:
+                    # Try to get the target sim and relationship track
+                    if hasattr(resolver, 'get_resolved_arg'):
+                        target_sim = resolver.get_resolved_arg('target_sim_info')
+                        if target_sim:
+                            data['target'] = f'{target_sim.first_name} {target_sim.last_name}'
+                        # Try to get relationship track info
+                        track = resolver.get_resolved_arg('relationship_track')
+                        if track:
+                            data['track'] = track.__name__ if hasattr(track, '__name__') else str(track)
+                    # Also try event_kwargs
+                    if hasattr(resolver, '_event_kwargs'):
+                        kwargs = resolver._event_kwargs
+                        if 'target_sim_info' in kwargs and 'target' not in data:
+                            target = kwargs['target_sim_info']
+                            if target:
+                                data['target'] = f'{target.first_name} {target.last_name}'
+                        if 'relationship_track' in kwargs:
+                            data['track'] = str(kwargs['relationship_track'])
+
                 # Whim events - try multiple ways to get whim data
                 if 'Whim' in event_name:
                     whim = None
@@ -354,6 +391,7 @@ def init_event_hooks() -> bool:
             TestEvent.SkillLevelChange,
             TestEvent.InteractionComplete,
             TestEvent.InteractionStart,
+            TestEvent.InteractionExitedPipeline,  # Failed/cancelled interactions
             TestEvent.MoodChange,
             TestEvent.BuffBeganEvent,
             TestEvent.RelationshipChanged,

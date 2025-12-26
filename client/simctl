@@ -4,11 +4,16 @@ CLI client for the Sims 4 simctl server.
 
 Usage:
     simctl ping                     - Test connection
-    simctl sims                     - List all sims
+    simctl list sims                - List all sims
+    simctl list objects [limit]     - List lot objects
+    simctl list inventory           - List sim's inventory
+    simctl list careers             - List available careers
+    simctl list lots [filter]       - List available lots
+    simctl sell <item>              - Sell inventory item (or 'all')
+    simctl breed <frog1> <frog2>    - Breed two frogs
     simctl active                   - Show active sim info
     simctl needs                    - Show active sim's needs
     simctl queue                    - Show interaction queue
-    simctl objects [limit]          - List lot objects
     simctl time                     - Show game time
     simctl mood                     - Show sim's mood
     simctl relationships            - Show sim's relationships
@@ -21,11 +26,15 @@ Usage:
     simctl fastest                  - Speed 3
 
     simctl do <action> [target]     - Do an action (by name)
-    simctl search <query>           - Search interactions
-    simctl find <query>             - Search objects
+    simctl search <query>           - Search interactions (default)
+    simctl search interactions <q>  - Search interactions
+    simctl search objects <query>   - Search objects on lot
+    simctl search sims <query>      - Search sims by name
+    simctl find <query>             - Search objects (alias)
     simctl cancel                   - Cancel queued actions
 
     simctl watch                    - Stream game events (Ctrl+C to stop)
+    simctl resume                   - Resume game, watch until idle, pause
 
     simctl chain <target> <actions> - Chain interactions with auto follow-up
     simctl chain <sequence> <target> - Run a named sequence
@@ -90,6 +99,35 @@ def load_sequences() -> dict:
 
 SHORTCUTS = load_shortcuts()
 SEQUENCES = load_sequences()
+
+# Stop condition for "idle" - sim standing or sitting with no action
+# Note: stand_Passive can fire during routing, so this may stop too early for walk commands
+IDLE_STOP = {"type": "InteractionStart", "filter": {"interaction": "stand_Passive|sit_Passive"}}
+
+
+def watch_until_idle(until_pattern: str = None, no_stop: bool = False, no_pause: bool = False, speed: str = None):
+    """Watch events until idle (or custom pattern), then pause."""
+    # Build stop_on filter
+    stop_on = None
+    if not no_stop:
+        if until_pattern:
+            stop_on = {"type": "InteractionStart", "filter": {"interaction": f"*{until_pattern}*"}}
+            print(f"Watching until: {until_pattern}")
+        else:
+            stop_on = IDLE_STOP.copy()
+            print("Watching until idle...")
+
+    # Set speed (default: normal)
+    speed_map = {"pause": "pause", "0": "pause", "normal": "normal", "1": "normal",
+                 "fast": "speed2", "2": "speed2", "fastest": "speed3", "3": "speed3"}
+    exec_speed = speed_map.get(speed, "normal") if speed else "normal"
+    send_cmd("set_speed", speed=exec_speed)
+    print(f"Speed: {exec_speed}\n")
+
+    watch_events(trace_timeout=120.0, stop_on=stop_on)
+    if stop_on and not no_pause:
+        send_cmd("set_speed", speed="pause")
+        print("\nComplete. (paused)")
 
 
 def send_cmd(action: str, **kwargs) -> dict:
@@ -217,7 +255,7 @@ def print_queue(data: dict) -> None:
         print(f"  {marker} {name}")
 
 
-def print_objects(data: dict) -> None:
+def print_objects(data: dict, active_pos: dict = None) -> None:
     """Format objects output."""
     if "error" in data:
         print(f"Error: {data['error']}")
@@ -228,8 +266,11 @@ def print_objects(data: dict) -> None:
 
     for obj in objects:
         pos = obj.get("position", {})
-        pos_str = f"({pos.get('x', 0):.0f}, {pos.get('y', 0):.0f}, {pos.get('z', 0):.0f})" if pos else ""
-        print(f"  {obj['id']:>20}  {obj['name']:<35} {pos_str}")
+        dist_str = ""
+        if active_pos and pos:
+            dist = calc_distance(active_pos, pos)
+            dist_str = f" {dist:>5.0f}m"
+        print(f"  {obj['id']:>20}  {obj['name']:<35}{dist_str}")
 
 
 def print_search(data: dict) -> None:
@@ -251,18 +292,51 @@ def _write_trace_file(filepath: str, events: list) -> None:
         json.dump(events, f, indent=2)
 
 
-def watch_events(trace_count: int = 0, trace_timeout: float = 5.0, until_callback: bool = False, output_file: str = None) -> list:
+def _match_pattern(pattern: str, value: str) -> bool:
+    """Match a single pattern against a value. Supports wildcards."""
+    if pattern.startswith('*') and pattern.endswith('*'):
+        return pattern[1:-1].lower() in value.lower()
+    elif pattern.endswith('*'):
+        return value.lower().startswith(pattern[:-1].lower())
+    elif pattern.startswith('*'):
+        return value.lower().endswith(pattern[1:].lower())
+    else:
+        return pattern.lower() == value.lower()
+
+
+def _match_stop_filter(filter_data: dict | None, event_data: dict) -> bool:
+    """Check if event data matches stop filter criteria."""
+    if not filter_data:
+        return True
+
+    for key, pattern in filter_data.items():
+        value = str(event_data.get(key, ''))
+        if isinstance(pattern, str):
+            # Support OR with |
+            if '|' in pattern:
+                if not any(_match_pattern(p, value) for p in pattern.split('|')):
+                    return False
+            elif not _match_pattern(pattern, value):
+                return False
+        elif value != str(pattern):
+            return False
+    return True
+
+
+def watch_events(trace_count: int = 0, trace_timeout: float = 5.0, until_callback: bool = False, output_file: str = None, stop_on: dict = None) -> list:
     """Stream events from the server.
 
     If trace_count > 0, collect that many events and return them.
     If trace_count == 0 and not until_callback, stream indefinitely (print to stdout).
     If until_callback, collect events until a callback_result is received.
     If output_file is set, write raw JSON events to file.
+    If stop_on is set, stop when event matches {'type': ..., 'filter': {...}}.
     """
     events = []
     raw_events = []  # For file output
+    completed_interactions = set()  # Track completed interactions to detect failures
     start_time = time.time()
-    trace_mode = trace_count > 0 or until_callback or output_file
+    trace_mode = trace_count > 0 or until_callback or output_file or stop_on
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.connect(("localhost", 8888))
@@ -309,12 +383,36 @@ def watch_events(trace_count: int = 0, trace_timeout: float = 5.0, until_callbac
                                 _write_trace_file(output_file, raw_events)
                             return events
 
-                        # Format timestamp
-                        ts = event.get("time", 0)
-                        time_str = datetime.fromtimestamp(ts).strftime("%H:%M:%S") if ts else "??:??:??"
-
-                        # Format event
+                        # Get event data for formatting and filtering
                         data = event.get("data", {})
+
+                        # Check for stop_on match (after formatting, so we can print it)
+                        stop_matched = False
+                        if stop_on:
+                            # Track completed interactions to distinguish failures from normal exits
+                            if event_type == "InteractionComplete":
+                                interaction = data.get("interaction", "")
+                                if interaction:
+                                    completed_interactions.add(interaction)
+                            # Stop on InteractionExitedPipeline only if it wasn't completed (i.e. failed)
+                            elif event_type == "InteractionExitedPipeline":
+                                interaction = data.get("interaction", "")
+                                # Skip noisy exits and normal completions
+                                if interaction not in ("sim-stand", "AnimationInteraction", ""):
+                                    if interaction not in completed_interactions:
+                                        # This interaction exited without completing = failure
+                                        stop_matched = True
+                            # Check configured stop condition
+                            elif event_type == stop_on.get("type"):
+                                stop_filter = stop_on.get("filter")
+                                if _match_stop_filter(stop_filter, data):
+                                    stop_matched = True
+
+                        # Format timestamp (game time + real time)
+                        ts = event.get("time", 0)
+                        real_time = datetime.fromtimestamp(ts).strftime("%H:%M:%S") if ts else "??:??:??"
+                        game_time = event.get("game_time", "??:??")
+                        time_str = f"{game_time} ({real_time})"
 
                         # Build data string from all fields
                         parts = []
@@ -337,7 +435,15 @@ def watch_events(trace_count: int = 0, trace_timeout: float = 5.0, until_callbac
                         data_str = " | ".join(parts) if parts else str(data)
                         formatted = f"[{time_str}] {event_type}: {data_str}"
 
-                        if trace_mode:
+                        # For stop_on mode, print live but also collect
+                        if stop_on:
+                            print(formatted, flush=True)
+                            events.append(formatted)
+                            if stop_matched:
+                                if output_file:
+                                    _write_trace_file(output_file, raw_events)
+                                return events
+                        elif trace_mode:
                             events.append(formatted)
                             if trace_count > 0 and len(events) >= trace_count:
                                 if output_file:
@@ -465,10 +571,139 @@ def main():
             result = send_cmd("get_queue", sim_id=sim_id) if sim_id else send_cmd("get_queue")
             print_queue(result)
 
+        elif cmd == "list":
+            if len(sys.argv) < 3:
+                print("Usage: simctl list <type> [limit]")
+                print("       simctl list objects [limit]")
+                print("       simctl list sims")
+                print("       simctl list inventory")
+                print("       simctl list careers")
+                print("       simctl list lots [filter]")
+                sys.exit(1)
+
+            subcmd = sys.argv[2]
+
+            if subcmd == "objects":
+                limit = int(sys.argv[3]) if len(sys.argv) > 3 else 50
+                result = send_cmd("get_lot_objects", limit=limit)
+                active = send_cmd("get_active_sim")
+                active_pos = active.get("position") if "error" not in active else None
+                print_objects(result, active_pos)
+
+            elif subcmd == "sims":
+                result = send_cmd("get_sims")
+                active = send_cmd("get_active_sim")
+                active_pos = active.get("position") if "error" not in active else None
+                print_sims(result, active_pos)
+
+            elif subcmd == "careers":
+                result = send_cmd("list_careers")
+                if "error" in result:
+                    print(f"Error: {result['error']}")
+                else:
+                    careers = result.get("careers", [])
+                    print(f"Available careers ({len(careers)}):\n")
+                    for c in careers:
+                        print(f"  {c['id']:>12}  {c['name']}")
+
+            elif subcmd == "lots":
+                result = send_cmd("list_lots")
+                if "error" in result:
+                    print(f"Error: {result['error']}")
+                else:
+                    lots = result.get("lots", [])
+                    filter_query = sys.argv[3].lower() if len(sys.argv) > 3 else None
+                    if filter_query:
+                        lots = [l for l in lots if
+                                filter_query in l.get("name", "").lower() or
+                                filter_query in l.get("venue", "").lower() or
+                                filter_query in l.get("neighborhood", "").lower()]
+                    lots.sort(key=lambda l: (l.get("residential", False), l.get("name", "")))
+                    print(f"Available lots ({len(lots)}):\n")
+                    for lot in lots:
+                        current = " *" if lot.get("is_current") else ""
+                        venue = lot.get("venue", "residential" if lot.get("residential") else "unknown")
+                        print(f"  {lot['zone_id']:>12}  {lot['name']:<30} {venue:<20} {lot['neighborhood']}{current}")
+
+            elif subcmd == "inventory" or subcmd == "inv":
+                result = send_cmd("get_inventory")
+                if "error" in result:
+                    print(f"Error: {result['error']}")
+                else:
+                    items = result.get("items", [])
+                    print(f"Inventory ({len(items)} items):\n")
+                    for item in items:
+                        value = item.get("value", 0)
+                        name = item.get("definition") or item.get("name", "Unknown")
+                        value_str = f"§{value}" if value else ""
+                        print(f"  {item['id']:>12}  {name:<40} {value_str}")
+
+            else:
+                print(f"Unknown list type: {subcmd}")
+                print("Available: objects, sims, careers, lots, inventory")
+                sys.exit(1)
+
+        # Keep 'objects' as alias for 'list objects'
         elif cmd == "objects":
             limit = int(sys.argv[2]) if len(sys.argv) > 2 else 50
             result = send_cmd("get_lot_objects", limit=limit)
-            print_objects(result)
+            active = send_cmd("get_active_sim")
+            active_pos = active.get("position") if "error" not in active else None
+            print_objects(result, active_pos)
+
+        elif cmd == "breed":
+            if len(sys.argv) < 4:
+                print("Usage: simctl breed <frog1> <frog2>")
+                print("       simctl breed GreenSpiral YellowSpots")
+                print("       simctl breed frog frog    # breed first two frogs")
+                print("\nUse 'simctl list inventory' to see frogs")
+                sys.exit(1)
+
+            frog1 = sys.argv[2]
+            frog2 = sys.argv[3]
+            result = send_cmd("breed_frogs", frog1=frog1, frog2=frog2)
+            if "error" in result:
+                print(f"Error: {result['error']}")
+            else:
+                print(f"Breeding {result['frog1']} with {result['frog2']}")
+                print("Use 'simctl resume' to watch the result")
+
+        elif cmd == "sell":
+            if len(sys.argv) < 3:
+                print("Usage: simctl sell <item>")
+                print("       simctl sell frog       # sell first matching item")
+                print("       simctl sell all        # sell all inventory items")
+                print("\nUse 'simctl list inventory' to see items")
+                sys.exit(1)
+
+            item_query = sys.argv[2]
+
+            if item_query.lower() == "all":
+                # Sell all items
+                result = send_cmd("get_inventory")
+                if "error" in result:
+                    print(f"Error: {result['error']}")
+                    sys.exit(1)
+                items = result.get("items", [])
+                if not items:
+                    print("Inventory is empty")
+                    sys.exit(0)
+                total = 0
+                for item in items:
+                    sell_result = send_cmd("sell_inventory", item=item["id"])
+                    if sell_result.get("success"):
+                        value = sell_result.get("value", 0)
+                        total += value
+                        print(f"Sold {sell_result['item']} for §{value}")
+                    else:
+                        print(f"Failed to sell {item.get('name')}: {sell_result.get('error')}")
+                print(f"\nTotal: §{total}")
+            else:
+                result = send_cmd("sell_inventory", item=item_query)
+                if "error" in result:
+                    print(f"Error: {result['error']}")
+                else:
+                    print(f"Sold {result['item']} for §{result.get('value', 0)}")
 
         elif cmd == "time":
             result = send_cmd("get_time")
@@ -575,31 +810,135 @@ def main():
 
         elif cmd == "search":
             if len(sys.argv) < 3:
-                print("Usage: simctl search <query>")
+                print("Usage: simctl search <subcommand> <query>")
+                print("       simctl search interactions <query>")
+                print("       simctl search objects <query>")
+                print("       simctl search sims <query>")
+                print("")
+                print("Shortcuts:")
+                print("       simctl search <query>   # defaults to interactions")
                 sys.exit(1)
-            query = sys.argv[2]
-            result = send_cmd("search_interactions", query=query, limit=30)
-            print_search(result)
 
+            subcmd = sys.argv[2]
+
+            # Check if it's a subcommand or a direct query (default to interactions)
+            if subcmd == "sims":
+                if len(sys.argv) < 4:
+                    print("Usage: simctl search sims <query>")
+                    sys.exit(1)
+                query = sys.argv[3].lower()
+                result = send_cmd("get_sims")
+                if "error" in result:
+                    print(f"Error: {result['error']}")
+                    sys.exit(1)
+
+                active = send_cmd("get_active_sim")
+                active_pos = active.get("position") if "error" not in active else None
+
+                matches = [s for s in result.get("sims", [])
+                          if query in s["first_name"].lower() or query in s["last_name"].lower()]
+                print(f"Found {len(matches)} sims matching '{query}':\n")
+                for sim in matches:
+                    name = f"{sim['first_name']} {sim['last_name']}"
+                    instanced = "✓" if sim.get("is_instanced") else " "
+                    dist_str = ""
+                    if active_pos and sim.get("position"):
+                        dist = calc_distance(active_pos, sim["position"])
+                        dist_str = f" {dist:>5.0f}m"
+                    print(f"  [{instanced}] {sim['id']:>20}  {name:<25}{dist_str}")
+
+            elif subcmd == "interactions":
+                if len(sys.argv) < 4:
+                    print("Usage: simctl search interactions <query>")
+                    sys.exit(1)
+                query = sys.argv[3]
+                result = send_cmd("search_interactions", query=query, limit=30)
+                print_search(result)
+
+            elif subcmd == "objects":
+                if len(sys.argv) < 4:
+                    print("Usage: simctl search objects <query>")
+                    sys.exit(1)
+                query = sys.argv[3]
+                result = send_cmd("get_lot_objects", limit=500)
+                if "error" in result:
+                    print(f"Error: {result['error']}")
+                    sys.exit(1)
+
+                active = send_cmd("get_active_sim")
+                active_pos = active.get("position") if "error" not in active else None
+
+                query_lower = query.lower()
+                matches = [o for o in result.get("objects", []) if query_lower in o["name"].lower()]
+                print(f"Found {len(matches)} objects matching '{query}':\n")
+                for obj in matches[:20]:
+                    pos = obj.get("position", {})
+                    dist_str = ""
+                    if active_pos and pos:
+                        dist = calc_distance(active_pos, pos)
+                        dist_str = f" {dist:>5.0f}m"
+                    print(f"  {obj['id']:>20}  {obj['name']:<35}{dist_str}")
+                if len(matches) > 20:
+                    print(f"\n  ... and {len(matches) - 20} more")
+
+            else:
+                # Default: treat as interaction search query
+                query = subcmd
+                result = send_cmd("search_interactions", query=query, limit=30)
+                print_search(result)
+
+        # Keep 'find' as alias for 'search objects'
         elif cmd == "find":
             if len(sys.argv) < 3:
-                print("Usage: simctl find <query>")
+                print("Usage: simctl find <query> [filter]")
+                print("Shows matching objects and their available interactions.")
+                print("Optional filter narrows shown interactions (e.g. 'upgrade')")
                 sys.exit(1)
+
             query = sys.argv[2]
+            interaction_filter = sys.argv[3].lower() if len(sys.argv) > 3 else None
+
             result = send_cmd("get_lot_objects", limit=500)
             if "error" in result:
                 print(f"Error: {result['error']}")
                 sys.exit(1)
+
+            active = send_cmd("get_active_sim")
+            active_pos = active.get("position") if "error" not in active else None
 
             query_lower = query.lower()
             matches = [o for o in result.get("objects", []) if query_lower in o["name"].lower()]
             print(f"Found {len(matches)} objects matching '{query}':\n")
             for obj in matches[:20]:
                 pos = obj.get("position", {})
-                pos_str = f"({pos.get('x', 0):.0f}, {pos.get('y', 0):.0f}, {pos.get('z', 0):.0f})" if pos else ""
-                print(f"  {obj['id']:>20}  {obj['name']:<35} {pos_str}")
+                dist_str = ""
+                if active_pos and pos:
+                    dist = calc_distance(active_pos, pos)
+                    dist_str = f" {dist:>5.0f}m"
+                print(f"  {obj['id']:>20}  {obj['name']:<35}{dist_str}")
             if len(matches) > 20:
                 print(f"\n  ... and {len(matches) - 20} more")
+
+            # Show interactions for first match
+            if matches:
+                target = matches[0]
+                interactions = send_cmd("get_interactions", target_id=target["id"])
+                if "error" not in interactions and interactions.get("interactions"):
+                    all_interactions = interactions.get("interactions", [])
+                    # Filter if specified
+                    if interaction_filter:
+                        filtered = [i for i in all_interactions if interaction_filter in i['name'].lower()]
+                        print(f"\nInteractions for {target['name']} matching '{interaction_filter}':\n")
+                        for item in filtered[:30]:
+                            print(f"  {item['id']:>10}  {item['name']}")
+                        if not filtered:
+                            print("  (none found)")
+                    else:
+                        print(f"\nInteractions for {target['name']}:\n")
+                        for item in all_interactions[:15]:
+                            print(f"  {item['id']:>10}  {item['name']}")
+                        if len(all_interactions) > 15:
+                            print(f"\n  ... and {len(all_interactions) - 15} more")
 
         elif cmd == "do":
             if len(sys.argv) < 3:
@@ -861,6 +1200,21 @@ def main():
                 except KeyboardInterrupt:
                     print("\nStopped watching.")
 
+        elif cmd == "resume":
+            # Resume game and watch until idle, then pause
+            no_pause = "--no-pause" in sys.argv
+            no_stop = "--no-stop" in sys.argv
+            speed = None
+            until_pattern = None
+
+            for i, arg in enumerate(sys.argv):
+                if arg in ("--speed", "-s") and i + 1 < len(sys.argv):
+                    speed = sys.argv[i + 1]
+                if arg in ("--until", "-u") and i + 1 < len(sys.argv):
+                    until_pattern = sys.argv[i + 1]
+
+            watch_until_idle(until_pattern, no_stop, no_pause, speed)
+
         elif cmd == "shortcuts":
             if not SHORTCUTS:
                 print("No shortcuts defined (check shortcuts.yaml)")
@@ -880,18 +1234,26 @@ def main():
 
         elif cmd == "chain":
             if len(sys.argv) < 3:
-                print("Usage: simctl chain <target> <action> [action ...] [--watch]")
-                print("       simctl chain <sequence> <target> [--watch]")
+                print("Usage: simctl chain <target> <action> [action ...] [options]")
+                print("       simctl chain <sequence> <target> [options]")
                 print("")
                 print("Chain interactions with automatic follow-up on completion.")
                 print("Each action executes after the previous one completes.")
                 print("")
                 print("Options:")
-                print("  --watch, -w   Watch events after starting chain")
+                print("  --watch, -w          Watch events, auto-pause when done")
+                print("  --speed, -s <speed>  Set game speed (normal, fast, fastest, 1-3)")
+                print("  --until, -u <pat>    Stop when interaction matches pattern")
+                print("  --no-stop            Don't auto-stop on idle (watch indefinitely)")
+                print("  --no-pause           Don't pause game when sequence completes")
+                print("")
+                print("With --watch: sets normal speed, stops on idle (*_Passive), then pauses.")
                 print("")
                 print("Examples:")
                 print("  simctl chain Alexander greet joke joke joke")
-                print("  simctl chain befriend Alexander --watch")
+                print("  simctl chain befriend Alexander -w")
+                print("  simctl chain befriend Alexander -w -s fast")
+                print("  simctl chain befriend Alexander -w -u joke  # stop after joke")
                 print("")
                 if SEQUENCES:
                     print("Available sequences:")
@@ -901,7 +1263,27 @@ def main():
                 sys.exit(1)
 
             # Parse args: either "chain <sequence> <target>" or "chain <target> <actions...>"
-            args = [a for a in sys.argv[2:] if a not in ("--watch", "-w")]
+            # Filter out option flags
+            option_flags = ("--watch", "-w", "--until", "-u", "--no-stop", "--speed", "-s", "--no-pause")
+            args = []
+            i = 2
+            until_pattern = None
+            no_stop = "--no-stop" in sys.argv
+            no_pause = "--no-pause" in sys.argv
+            speed = None
+            while i < len(sys.argv):
+                arg = sys.argv[i]
+                if arg in ("--until", "-u") and i + 1 < len(sys.argv):
+                    until_pattern = sys.argv[i + 1]
+                    i += 2
+                elif arg in ("--speed", "-s") and i + 1 < len(sys.argv):
+                    speed = sys.argv[i + 1]
+                    i += 2
+                elif arg in option_flags:
+                    i += 1
+                else:
+                    args.append(arg)
+                    i += 1
 
             # Check if first arg is a sequence name
             if args[0] in SEQUENCES:
@@ -948,51 +1330,19 @@ def main():
 
             # Send chain request and optionally watch
             if watch_mode:
-                # Keep connection open for chain + watch
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                    s.connect(("localhost", 8888))
-                    # Send chain
-                    request = {"action": "chain", "sequence": expanded, "target_id": target_id}
-                    s.send(json.dumps(request).encode() + b"\n")
+                # First send the chain command
+                result = send_cmd("chain", sequence=expanded, target_id=target_id)
+                if not result.get("success"):
+                    print(f"Error: {result.get('error', 'Unknown error')}")
+                    sys.exit(1)
 
-                    # Read chain response
-                    buf = b""
-                    while b"\n" not in buf:
-                        buf += s.recv(4096)
-                    line, buf = buf.split(b"\n", 1)
-                    result = json.loads(line.decode())
+                pushed = result.get('pushed', [])
+                print(f"Queued {len(pushed)} interactions:")
+                for p in pushed:
+                    print(f"  - {p}")
+                print()
 
-                    if result.get("success"):
-                        pushed = result.get('pushed', [])
-                        print(f"Queued {len(pushed)} interactions:", flush=True)
-                        for p in pushed:
-                            print(f"  - {p}", flush=True)
-                        print("\nWatching events (Ctrl+C to stop)...\n", flush=True)
-
-                        # Now switch to watch mode on same connection
-                        s.send(b'{"action": "watch"}\n')
-
-                        # Stream events
-                        try:
-                            while True:
-                                data = s.recv(4096)
-                                if not data:
-                                    break
-                                buf += data
-                                while b"\n" in buf:
-                                    line, buf = buf.split(b"\n", 1)
-                                    if line.strip():
-                                        event = json.loads(line.decode())
-                                        ts = datetime.fromtimestamp(event.get("time", 0)).strftime("%H:%M:%S")
-                                        etype = event.get("type", "Unknown")
-                                        data = event.get("data", {})
-                                        sim = data.get("sim", "")
-                                        extra = " | ".join(f"{v}" for k, v in data.items() if k != "sim" and v)
-                                        print(f"[{ts}] {etype}: {sim} | {extra}", flush=True)
-                        except KeyboardInterrupt:
-                            print("\nStopped watching")
-                    else:
-                        print(f"Error: {result.get('error', 'Unknown error')}")
+                watch_until_idle(until_pattern, no_stop, no_pause, speed)
             else:
                 result = send_cmd("chain", sequence=expanded, target_id=target_id)
                 if result.get("success"):
@@ -1252,16 +1602,19 @@ def main():
                 print(f"Error: {result.get('error', 'Unknown error')}")
 
         elif cmd == "raw":
-            # Send raw JSON for testing
+            # Send raw JSON or action name for testing
             if len(sys.argv) < 3:
-                print("Usage: simctl raw '<json>'")
+                print("Usage: simctl raw <action>")
+                print("       simctl raw '{\"action\": \"ping\"}'")
                 sys.exit(1)
-            request = json.loads(sys.argv[2])
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.connect(("localhost", 8888))
-                s.send(json.dumps(request).encode() + b"\n")
-                data = s.recv(8192)
-                print_json(json.loads(data.decode()))
+            arg = sys.argv[2]
+            # If it looks like JSON, parse it; otherwise treat as action name
+            if arg.startswith("{"):
+                request = json.loads(arg)
+            else:
+                request = {"action": arg}
+            result = send_cmd(**request) if "action" in request else send_cmd(request.get("action", "ping"))
+            print_json(result)
 
         elif cmd == "whims":
             sim_id = int(sys.argv[2]) if len(sys.argv) > 2 else None
